@@ -1,0 +1,400 @@
+//// Keys and packet protection for QUIC (RFC 9001).
+////
+//// HKDF (RFC 5869) and the TLS 1.3 HKDF-Expand-Label (RFC 8446 section
+//// 7.1), the Initial secrets derived from the client's connection ID, AEAD
+//// payload protection and header protection, the keys of each key update,
+//// the Retry Integrity Tag, and the sealing of session tickets. The
+//// primitives come from Erlang's crypto application through a small FFI;
+//// nothing here is cryptography of our own.
+
+// SPDX-License-Identifier: Apache-2.0
+
+module crypto
+
+import pooka/bit
+import pooka/bit_array
+import whiplash/quic
+
+external _Otp from erlang "whiplash_quic_crypto" {
+  hmac(hash: Int, key: BitArray, bytes: BitArray) -> BitArray
+
+  xor_prefix(bytes: BitArray, mask: BitArray) -> BitArray
+
+  mask(cipher: Int, key: BitArray, sample: BitArray) -> BitArray
+
+  seal(
+    cipher: Int,
+    key: BitArray,
+    iv: BitArray,
+    payload: BitArray,
+    header: BitArray
+  ) -> Result(BitArray, Nil)
+
+  open(
+    cipher: Int,
+    key: BitArray,
+    iv: BitArray,
+    payload: BitArray,
+    header: BitArray
+  ) -> Result(BitArray, Nil)
+}
+
+/// The salt for QUIC version 1's Initial secrets (RFC 9001 section 5.2).
+initial_salt() -> BitArray {
+  <<0x38, 0x76, 0x2c, 0xf7, 0xf5, 0x59, 0x34, 0xb3, 0x4d, 0x17, 0x9a, 0xe6, 0xa4, 0xc8, 0x0c, 0xad, 0xcc, 0xbb, 0x7f, 0x0a>>
+}
+
+/// The AEAD a connection agreed on in its handshake.
+enum Cipher {
+  Aes128Gcm,
+  Aes256Gcm,
+  ChaCha20Poly1305
+}
+
+/// The keys protecting one direction of one packet number space.
+class Keys(cipher: Cipher, key: BitArray, iv: BitArray, hp: BitArray)
+
+/// HKDF-Extract with SHA-256.
+hkdf_extract(salt: BitArray, input: BitArray) -> BitArray {
+  _Otp.hmac(256, salt, input)
+}
+
+/// HKDF-Expand-Label with SHA-256 (RFC 8446 section 7.1).
+hkdf_expand_label(
+  secret: BitArray,
+  label: String,
+  context: BitArray,
+  length: Int
+) -> BitArray {
+  _expand_label(secret, label, context, length, 256)
+}
+
+/// The HkdfLabel structure HKDF-Expand-Label expands, as bytes: the length,
+/// then "tls13 " and the label, then the context.
+hkdf_label(label: String, context: BitArray, length: Int) -> BitArray {
+  let text = <<("tls13 " + label):utf8>>
+  let size = bit_array.byte_size(text)
+  let context_size = bit_array.byte_size(context)
+  let assert True = size >= 7 && size <= 255 && context_size <= 255 && length >= 0 && length <= 65535 && bit_array.bit_size(
+    context
+  ) % 8 == 0
+  <<length:16, size, text:bits, context_size, context:bits>>
+}
+
+/// The Initial keys for both directions, from the client's first
+/// destination connection ID: `#(client, server)`.
+initial_keys(destination: BitArray) -> #(Keys, Keys) {
+  let secret = hkdf_extract(initial_salt(), destination)
+  #(
+    keys(Cipher.Aes128Gcm, hkdf_expand_label(secret, "client in", <<>>, 32)),
+    keys(Cipher.Aes128Gcm, hkdf_expand_label(secret, "server in", <<>>, 32))
+  )
+}
+
+/// The keys of a secret the handshake produced.
+keys(cipher: Cipher, secret: BitArray) -> Keys {
+  let #(length, hash) = match cipher {
+    Cipher.Aes128Gcm -> #(16, 256)
+    Cipher.Aes256Gcm -> #(32, 384)
+    Cipher.ChaCha20Poly1305 -> #(32, 256)
+  }
+  let expected = match hash {
+    384 -> 48
+    _ -> 32
+  }
+  let assert True = bit_array.byte_size(secret) == expected
+  Keys(
+    cipher,
+    _expand_label(secret, "quic key", <<>>, length, hash),
+    _expand_label(secret, "quic iv", <<>>, 12, hash),
+    _expand_label(secret, "quic hp", <<>>, length, hash)
+  )
+}
+
+/// The nonce for a packet: the IV XORed with the packet number.
+nonce(iv: BitArray, packet_number: Int) -> BitArray {
+  let assert <<value:96>> = iv
+  let assert True = packet_number >= 0 && packet_number <= 4611686018427387903
+  <<bit.xor(value, packet_number):96>>
+}
+
+/// The five bytes of mask for a sample of protected payload.
+header_mask(keys: Keys, sample: BitArray) -> BitArray {
+  let assert True = bit_array.byte_size(sample) == 16
+  _Otp.mask(_cipher(keys.cipher), keys.hp, sample)
+}
+
+/// Protect a packet: encrypt the payload with the header as associated
+/// data, then protect the header. `header` ends with the packet number,
+/// `pn_length` bytes long.
+protect(
+  keys: Keys,
+  header: BitArray,
+  pn_length: Int,
+  packet_number: Int,
+  payload: BitArray
+) -> BitArray {
+  let size = bit_array.byte_size(header)
+  let assert True = pn_length >= 1 && pn_length <= 4 && size > pn_length
+  let offset = size - pn_length
+  let assert <<first, _:bytes>> = header
+  let assert True = bit.and(first, 3) + 1 == pn_length
+  let assert Ok(encrypted) = _Otp.seal(
+    _cipher(keys.cipher),
+    keys.key,
+    nonce(keys.iv, packet_number),
+    payload,
+    header
+  )
+  let packet = <<header:bits, encrypted:bits>>
+  let sample_offset = offset + 4
+  let assert <<_:size(sample_offset)-bytes, sample:size(16)-bytes, _:bytes>> = packet
+  let mask = header_mask(keys, sample)
+  let protected = _mask_header(header, offset, pn_length, mask)
+  <<protected:bits, encrypted:bits>>
+}
+
+/// Remove protection from a packet whose packet number starts at
+/// `pn_offset`: the header, the packet number, and the payload.
+unprotect(keys: Keys, packet: BitArray, pn_offset: Int, largest: Int) -> Result(
+  #(BitArray, Int, BitArray),
+  Nil
+) {
+  match open(keys, packet, pn_offset, largest)? {
+    #(header, number, payload, True) -> Ok(#(header, number, payload))
+    _ -> Error(Nil)
+  }
+}
+
+/// `unprotect`, but a packet whose reserved header bits are set still opens;
+/// the fourth element says whether they were clear. RFC 9000 makes set
+/// reserved bits a PROTOCOL_VIOLATION, which the connection reports.
+open(keys: Keys, packet: BitArray, pn_offset: Int, largest: Int) -> Result(
+  #(BitArray, Int, BitArray, Bool),
+  Nil
+) {
+  let found = unmask(keys, packet, pn_offset, largest)?
+  let payload = decrypt(keys, found)?
+  Ok(#(found.header, found.number, payload, found.reserved_clear))
+}
+
+/// A packet with its header protection removed and its payload still sealed:
+/// the header as the AEAD sees it, the full packet number, the sealed bytes,
+/// and whether the reserved bits are clear and the fixed bit set.
+class Unmasked(
+  header: BitArray,
+  number: Int,
+  sealed: BitArray,
+  reserved_clear: Bool
+) {
+  /// The key phase bit of a short header, 0 or 1 (RFC 9001 section 6).
+  key_phase() -> Int {
+    let assert <<first, _:bytes>> = header
+    match bit.and(first, 4) {
+      0 -> 0
+      _ -> 1
+    }
+  }
+}
+
+/// Remove header protection only. Header protection keys never change, so
+/// the key phase bit can be read before choosing the keys that open the
+/// payload (RFC 9001 section 6.3).
+///
+/// ```pooka
+/// let found = crypto.unmask(keys, packet, 9, largest)?
+/// let payload = crypto.decrypt(keys, found)?
+/// ```
+unmask(keys: Keys, packet: BitArray, pn_offset: Int, largest: Int) -> Result(
+  Unmasked,
+  Nil
+) {
+  match pn_offset >= 1 && largest >= -1 && largest < 4611686018427387903 {
+    False -> Error(Nil)
+    True -> {
+      let sample_offset = pn_offset + 4
+      match packet {
+        <<_:size(sample_offset)-bytes, sample:size(16)-bytes, _:bytes>> -> {
+          let <<mask, mask_rest:bytes>> = header_mask(keys, sample)
+          let assert <<first, _:bytes>> = packet
+          let first_mask = match bit.and(first, 128) {
+            0 -> 31
+            _ -> 15
+          }
+          let first = bit.xor(first, bit.and(mask, first_mask))
+          let length = bit.and(first, 3) + 1
+          let middle_size = pn_offset - 1
+          let assert <<_, middle:size(middle_size)-bytes, protected:size(length)-bytes, encrypted:bytes>> = packet
+          let number_bytes = _xor(protected, mask_rest, <<>>)
+          let number_bits = length * 8
+          let assert <<truncated:size(number_bits)>> = number_bytes
+          let number = quic.decode_packet_number(
+            largest,
+            truncated,
+            number_bits
+          )
+          let reserved = match bit.and(first, 128) {
+            0 -> 24
+            _ -> 12
+          }
+          Ok(
+            Unmasked(
+              <<first, middle:bits, number_bytes:bits>>,
+              number,
+              encrypted,
+              bit.and(first, reserved) == 0 && bit.and(first, 64) == 64
+            )
+          )
+        }
+        _ -> Error(Nil)
+      }
+    }
+  }
+}
+
+/// Open the payload of an unmasked packet.
+decrypt(keys: Keys, found: Unmasked) -> Result(BitArray, Nil) {
+  _Otp.open(
+    _cipher(keys.cipher),
+    keys.key,
+    nonce(keys.iv, found.number),
+    found.sealed,
+    found.header
+  )
+}
+
+/// The secret of the next key phase (RFC 9001 section 6.1): HKDF-Expand-Label
+/// with "quic ku".
+next_secret(secret: BitArray) -> BitArray {
+  hkdf_expand_label(secret, "quic ku", <<>>, bit_array.byte_size(secret))
+}
+
+/// Keys for the next key phase. The header protection key stays: it is not
+/// updated (RFC 9001 section 6).
+///
+/// ```pooka
+/// let secret = crypto.next_secret(secret)
+/// let keys = crypto.updated(keys, secret)
+/// ```
+updated(old: Keys, secret: BitArray) -> Keys {
+  let fresh = keys(old.cipher, secret)
+  Keys(old.cipher, fresh.key, fresh.iv, old.hp)
+}
+
+/// The Retry Integrity Tag (RFC 9001 section 5.8): AES-128-GCM over the
+/// Retry pseudo-packet, with the fixed key and nonce of QUIC version 1.
+retry_tag(original: BitArray, retry: BitArray) -> BitArray {
+  let key = <<0xbe, 0x0c, 0x69, 0x0b, 0x9f, 0x66, 0x57, 0x5a, 0x1d, 0x76, 0x6b, 0x54, 0xe3, 0x68, 0xc8, 0x4e>>
+  let nonce = <<0x46, 0x15, 0x99, 0xd3, 0x5d, 0x63, 0x2b, 0xf2, 0x23, 0x98, 0x25, 0xbb>>
+  let pseudo = <<(bit_array.byte_size(original)), original:bits, retry:bits>>
+  let assert Ok(tag) = _Otp.seal(0, key, nonce, <<>>, pseudo)
+  tag
+}
+
+_expand_label(
+  secret: BitArray,
+  label: String,
+  context: BitArray,
+  length: Int,
+  hash: Int
+) -> BitArray {
+  let size = match hash {
+    384 -> 48
+    _ -> 32
+  }
+  let assert True = length >= 0 && length <= size * 255
+  let info = hkdf_label(label, context, length)
+  _expand(secret, info, length, hash, 1, <<>>, <<>>)
+}
+
+// HKDF expansion is protocol glue, not a new hash implementation. OTP owns
+// each HMAC; the previous block and one-octet counter follow RFC 5869 2.3.
+_expand(
+  secret: BitArray,
+  info: BitArray,
+  length: Int,
+  hash: Int,
+  count: Int,
+  previous: BitArray,
+  acc: BitArray
+) -> BitArray {
+  match bit_array.byte_size(acc) >= length {
+    True -> {
+      let assert <<result:size(length)-bytes, _:bytes>> = acc
+      result
+    }
+    False -> {
+      let next = _Otp.hmac(hash, secret, <<previous:bits, info:bits, count>>)
+      _expand(
+        secret,
+        info,
+        length,
+        hash,
+        count + 1,
+        next,
+        <<acc:bits, next:bits>>
+      )
+    }
+  }
+}
+
+_cipher(cipher: Cipher) -> Int {
+  match cipher {
+    Cipher.Aes128Gcm -> 0
+    Cipher.Aes256Gcm -> 1
+    Cipher.ChaCha20Poly1305 -> 2
+  }
+}
+
+_mask_header(header: BitArray, offset: Int, length: Int, mask: BitArray) -> BitArray {
+  let middle_size = offset - 1
+  let assert <<first, middle:size(middle_size)-bytes, number:size(length)-bytes>> = header
+  let assert <<mask, rest:bytes>> = mask
+  let first_mask = match bit.and(first, 128) {
+    0 -> 31
+    _ -> 15
+  }
+  <<bit.xor(first, bit.and(mask, first_mask)), middle:bits, _xor(
+    number,
+    rest,
+    <<>>
+    ): bits>>
+}
+
+_xor(bytes: BitArray, mask: BitArray, _acc: BitArray) -> BitArray {
+  let assert True = bit_array.byte_size(mask) >= bit_array.byte_size(bytes)
+  _Otp.xor_prefix(bytes, mask)
+}
+
+external _Random from erlang "whiplash_quic_crypto" {
+  random(size: Int) -> BitArray
+}
+
+/// Seal a session ticket's contents under a server's ticket key (32 bytes,
+/// AES-256-GCM). The result starts with the twelve random bytes of its nonce,
+/// which also name the ticket.
+seal_ticket(key: BitArray, contents: BitArray) -> BitArray {
+  let nonce = _Random.random(12)
+  let assert Ok(sealed) = _Otp.seal(
+    1,
+    key,
+    nonce,
+    contents,
+    <<"whiplash ticket":utf8>>
+  )
+  <<nonce:bits, sealed:bits>>
+}
+
+/// Open a ticket sealed with `seal_ticket`; an error for any other bytes.
+open_ticket(key: BitArray, ticket: BitArray) -> Result(BitArray, Nil) {
+  match ticket {
+    <<nonce:bytes-size(12), sealed:bytes>> -> _Otp.open(
+      1,
+      key,
+      nonce,
+      sealed,
+      <<"whiplash ticket":utf8>>
+    )
+    _ -> Error(Nil)
+  }
+}

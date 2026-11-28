@@ -1,0 +1,138 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//// Properties of the parser over generated input: any pipeline of requests,
+//// cut anywhere, parses to the same messages and bodies.
+
+module properties_test
+
+import poke/generator.{Generator}
+import poke/property
+import poke/should
+import pooka/bit_array
+import whiplash/http1.{BodyChunk, Event, MessageEnd, RequestHead}
+import pooka/int
+import pooka/list
+
+/// One request: its body as octets, whether it is chunked, and the chunk
+/// size used when it is.
+class Message(body: List(Int), chunked: Bool, size: Int)
+
+_messages() -> Generator(List(Message)) {
+  let one = generator.map(
+    generator.pair(
+      generator.list_of(generator.integers(0, 255), 40),
+      generator.pair(generator.booleans(), generator.integers(1, 9))
+    ),
+    fn(found: #(List(Int), #(Bool, Int))) {
+      Message(found.0, found.1.0, found.1.1)
+    }
+  )
+  generator.list_of(one, 5)
+}
+
+_bytes(values: List(Int)) -> BitArray {
+  bit_array.concat(list.map(values, fn(c: Int) { <<c>> }))
+}
+
+_wire(message: Message) -> BitArray {
+  let body = _bytes(message.body)
+  match message.chunked {
+    False -> <<"POST /p HTTP/1.1\r\nHost: x\r\nContent-Length: ":utf8, int.to_string(
+      bit_array.byte_size(body)
+      ): utf8, "\r\n\r\n": utf8, body: bits>>
+    True -> <<"POST /p HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n":utf8, _chunked(
+      body,
+      message.size,
+      <<>>
+      ): bits, http1.last_chunk([]): bits>>
+  }
+}
+
+_chunked(body: BitArray, size: Int, acc: BitArray) -> BitArray {
+  match body {
+    <<part:bytes-size(size), rest:bytes>> -> _chunked(
+      rest,
+      size,
+      <<acc:bits, http1.chunk(part):bits>>
+    )
+    _ -> <<acc:bits, http1.chunk(body):bits>>
+  }
+}
+
+// Feed in pieces of the given sizes, cycling, and gather every event.
+_feed(
+  parser: http1.Parser,
+  bytes: BitArray,
+  cuts: List(Int),
+  all: List(Int),
+  acc: List(Event)
+) -> #(List(Event), http1.Parser) {
+  match bytes {
+    <<>> -> #(acc, parser)
+    _ -> {
+      let #(size, cuts) = match cuts {
+        [first, ..rest] -> #(first, rest)
+        [] -> match all {
+          [first, ..rest] -> #(first, rest)
+          [] -> #(bit_array.byte_size(bytes), [])
+        }
+      }
+      let size = int.min(size, bit_array.byte_size(bytes))
+      let assert <<piece:bytes-size(size), rest:bytes>> = bytes
+      let #(events, parser) = should.be_ok(http1.feed(parser, piece))
+      _feed(parser, rest, cuts, all, list.concat(acc, events))
+    }
+  }
+}
+
+// The body of each message, in order, from the events.
+_bodies(events: List(Event), current: BitArray, acc: List(BitArray)) -> List(
+  BitArray
+) {
+  match events {
+    [] -> list.reverse(acc)
+    [event, ..rest] -> match event {
+      RequestHead(_, _, _, _, _, _, _, _) -> _bodies(rest, <<>>, acc)
+      BodyChunk(data) -> _bodies(rest, <<current:bits, data:bits>>, acc)
+      MessageEnd -> _bodies(rest, <<>>, [current, ..acc])
+      _ -> _bodies(rest, current, acc)
+    }
+  }
+}
+
+test "any pipeline, cut anywhere, parses to the same messages" {
+  let source = generator.pair(
+    _messages(),
+    generator.list_of(generator.integers(1, 23), 8)
+  )
+  property.for_all(source, fn(found: #(List(Message), List(Int))) {
+    let #(messages, cuts) = found
+    let wire = bit_array.concat(list.map(messages, _wire))
+    let #(events, parser) = _feed(
+      http1.requests(http1.default_limits()),
+      wire,
+      cuts,
+      cuts,
+      []
+    )
+    should.equal(_bodies(events, <<>>, []), list.map(messages, fn(m: Message) {
+      _bytes(m.body)
+    }))
+    should.equal(http1.finish(parser), Ok([]))
+  })
+}
+
+test "chunk and last_chunk round-trip through the parser" {
+  let source = generator.pair(
+    generator.list_of(generator.integers(0, 255), 200),
+    generator.integers(1, 64)
+  )
+  property.for_all(source, fn(found: #(List(Int), Int)) {
+    let #(body, size) = found
+    let message = Message(body, True, size)
+    let #(events, _) = should.be_ok(
+      http1.feed(http1.requests(http1.default_limits()), _wire(message))
+    )
+    should.equal(_bodies(events, <<>>, []), [_bytes(body)])
+  })
+}

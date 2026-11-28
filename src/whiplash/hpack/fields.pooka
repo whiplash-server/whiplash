@@ -1,0 +1,302 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//// HTTP/2 and HTTP/3 share field semantics even though their framing and
+//// compression differ. Validate pseudo-header order, ordinary field tokens,
+//// prohibited connection fields, whitespace/controls, and Content-Length here.
+//// RFC 9113 section 8.2 and RFC 9114 section 4.2 use the same HTTP vocabulary.
+module fields
+
+import whiplash/hpack
+import pooka/list
+import pooka/string
+import pooka/bit_array
+
+/// `request` for fields `hpack.decode_checked` has already found valid: only
+/// the pseudo-header and connection-specific rules remain.
+request_checked(fields: List(hpack.Field), extended: Bool) -> Result(Int, Nil) {
+  _pseudo(fields, "", False, False, False, False, False, extended)
+}
+
+request(fields: List(hpack.Field), extended: Bool) -> Result(Int, Nil) {
+  let _ = match list.all(fields, _valid) {
+    True -> Ok(Nil)
+    False -> Error(Nil)
+  }?
+  _pseudo(fields, "", False, False, False, False, False, extended)
+}
+
+_pseudo(
+  fields: List(hpack.Field),
+  method: String,
+  scheme: Bool,
+  path: Bool,
+  authority: Bool,
+  protocol: Bool,
+  regular: Bool,
+  extended: Bool
+) -> Result(Int, Nil) {
+  match fields {
+    [hpack.Field(name, value, _), ..rest] -> match name {
+      ":method" if method == "" && _token(value) -> _pseudo(
+        rest,
+        value,
+        scheme,
+        path,
+        authority,
+        protocol,
+        regular,
+        extended
+      )
+      ":scheme" if !scheme && value != "" -> _pseudo(
+        rest,
+        method,
+        True,
+        path,
+        authority,
+        protocol,
+        regular,
+        extended
+      )
+      ":path" if !path && value != "" -> _pseudo(
+        rest,
+        method,
+        scheme,
+        True,
+        authority,
+        protocol,
+        regular,
+        extended
+      )
+      ":authority" if !authority -> _pseudo(
+        rest,
+        method,
+        scheme,
+        path,
+        True,
+        protocol,
+        regular,
+        extended
+      )
+      ":protocol" if !protocol && extended && _token(value) -> _pseudo(
+        rest,
+        method,
+        scheme,
+        path,
+        authority,
+        True,
+        regular,
+        extended
+      )
+      _ -> match string.starts_with(name, ":") {
+        True -> Error(Nil)
+        False -> {
+          let _ = _complete(method, scheme, path, authority, protocol)?
+          _regular(fields, -1)
+        }
+      }
+    }
+    [] -> {
+      let _ = _complete(method, scheme, path, authority, protocol)?
+      Ok(-1)
+    }
+  }
+}
+
+// A CONNECT names only an authority; an extended CONNECT (RFC 8441) and
+// every other method need a scheme and a path.
+_complete(
+  method: String,
+  scheme: Bool,
+  path: Bool,
+  authority: Bool,
+  protocol: Bool
+) -> Result(Nil, Nil) {
+  match method {
+    "" -> Error(Nil)
+    "CONNECT" -> match protocol {
+      True -> match scheme && path && authority {
+        True -> Ok(Nil)
+        False -> Error(Nil)
+      }
+      False -> match authority && !scheme && !path {
+        True -> Ok(Nil)
+        False -> Error(Nil)
+      }
+    }
+    _ -> match scheme && path && !protocol {
+      True -> Ok(Nil)
+      False -> Error(Nil)
+    }
+  }
+}
+
+_regular(fields: List(hpack.Field), length: Int) -> Result(Int, Nil) {
+  match fields {
+    [] -> Ok(length)
+    [hpack.Field(name, value, _), ..rest] -> match name {
+      "connection" -> Error(Nil)
+      "keep-alive" -> Error(Nil)
+      "proxy-connection" -> Error(Nil)
+      "transfer-encoding" -> Error(Nil)
+      "upgrade" -> Error(Nil)
+      "te" -> match value == "trailers" {
+        True -> _regular(rest, length)
+        False -> Error(Nil)
+      }
+      "content-length" -> match _digits(<<value:utf8>>) && value != "" {
+        False -> Error(Nil)
+        True -> match _number(<<value:utf8>>, 0) {
+          n if length == -1 || length == n -> _regular(rest, n)
+          _ -> Error(Nil)
+        }
+      }
+      _ -> match string.starts_with(name, ":") || !_lower_token(<<name:utf8>>) {
+        True -> Error(Nil)
+        False -> _regular(rest, length)
+      }
+    }
+  }
+}
+
+/// Trailers carry ordinary fields only; they cannot change message framing.
+trailers(fields: List(hpack.Field)) -> Result(Nil, Nil) {
+  let _ = match list.all(fields, _valid) && !list.any(fields, fn(field) {
+    field.name == "content-length" || string.starts_with(field.name, ":")
+  }) {
+    True -> Ok(Nil)
+    False -> Error(Nil)
+  }?
+  let _ = _regular(fields, -1)?
+  Ok(Nil)
+}
+
+_valid(field: hpack.Field) -> Bool {
+  let name = match <<field.name:utf8>> {
+    <<58, rest:bytes>> -> rest
+    _ -> <<field.name:utf8>>
+  }
+  !bit_array.is_empty(name) && _lower_token(name) && _value(
+    <<field.value:utf8>>
+  ) && !_edge_space(
+    <<field.value:utf8>>
+  )
+}
+
+_edge_space(bytes: BitArray) -> Bool {
+  match bytes {
+    <<c, _:bytes>> if c == 32 || c == 9 -> True
+    _ -> _last_space(bytes)
+  }
+}
+
+// The last octet, read in place rather than by walking the value.
+_last_space(bytes: BitArray) -> Bool {
+  let last = bit_array.byte_size(bytes) - 1
+  match last >= 0 {
+    False -> False
+    True -> match bytes {
+      <<_:bytes-size(last), c>> -> c == 32 || c == 9
+      _ -> False
+    }
+  }
+}
+
+_value(bytes: BitArray) -> Bool {
+  match bytes {
+    <<>> -> True
+    <<c, rest:bytes>> if (c >= 32 && c != 127) || c == 9 -> _value(rest)
+    _ -> False
+  }
+}
+
+_token(value: String) -> Bool {
+  value != "" && _token_bytes(<<value:utf8>>)
+}
+
+_token_bytes(bytes: BitArray) -> Bool {
+  match bytes {
+    <<>> -> True
+    <<c, rest:bytes>> -> (
+      (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || list.contains(
+        [33, 35, 36, 37, 38, 39, 42, 43, 45, 46, 94, 95, 96, 124, 126],
+        c
+      )
+    ) && _token_bytes(rest)
+    _ -> False
+  }
+}
+
+// tchar without capitals: a field name as HTTP/2 carries it (RFC 9113
+// section 8.2.1). Each octet is one scalar decision.
+_lower_token(bytes: BitArray) -> Bool {
+  match bytes {
+    <<>> -> True
+    <<c, rest:bytes>> -> match (c >= 97 && c <= 122) || (c >= 48 && c <= 57) {
+      True -> _lower_token(rest)
+      False -> match c {
+        33 -> _lower_token(rest)
+        35 -> _lower_token(rest)
+        36 -> _lower_token(rest)
+        37 -> _lower_token(rest)
+        38 -> _lower_token(rest)
+        39 -> _lower_token(rest)
+        42 -> _lower_token(rest)
+        43 -> _lower_token(rest)
+        45 -> _lower_token(rest)
+        46 -> _lower_token(rest)
+        94 -> _lower_token(rest)
+        95 -> _lower_token(rest)
+        96 -> _lower_token(rest)
+        124 -> _lower_token(rest)
+        126 -> _lower_token(rest)
+        _ -> False
+      }
+    }
+    _ -> False
+  }
+}
+
+// Decimal digits already checked by _digits.
+_number(bytes: BitArray, value: Int) -> Int {
+  match bytes {
+    <<c, rest:bytes>> -> _number(rest, value * 10 + c - 48)
+    _ -> value
+  }
+}
+
+_digits(bytes: BitArray) -> Bool {
+  match bytes {
+    <<>> -> True
+    <<c, rest:bytes>> if c >= 48 && c <= 57 -> _digits(rest)
+    _ -> False
+  }
+}
+
+/// Ordinary response fields, with an optional declared body length.
+response(fields: List(hpack.Field)) -> Result(Int, Nil) {
+  let _ = match list.all(fields, _valid) && !list.any(fields, fn(field) {
+    string.starts_with(field.name, ":")
+  }) {
+    True -> Ok(Nil)
+    False -> Error(Nil)
+  }?
+  _regular(fields, -1)
+}
+
+/// Bound the normalised field list, including per-field metadata overhead.
+/// Stop counting once the budget is exhausted; repeated indexed fields must
+/// not turn a tiny compressed block into an unbounded application request.
+within_limit(fields: List(hpack.Field), limit: Int) -> Bool {
+  match limit < 0 {
+    True -> False
+    False -> match fields {
+      [] -> True
+      [field, ..rest] -> within_limit(
+        rest,
+        limit - bit_array.byte_size(<<field.name:utf8>>) - bit_array.byte_size(
+          <<field.value:utf8>>
+        ) - 32
+      )
+    }
+  }
+}

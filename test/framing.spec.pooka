@@ -1,0 +1,430 @@
+// SPDX-License-Identifier: Apache-2.0
+module framing_test
+
+import whiplash/http1.{BodyChunk, Event, MessageEnd, RequestHead}
+import pooka/bit_array
+import pooka/list
+import pooka/string
+import poke/should
+
+parse(bytes: BitArray) -> #(List(Event), http1.Parser) {
+  should.be_ok(http1.feed(http1.requests(http1.default_limits()), bytes))
+}
+
+parts(bytes: BitArray, cut: Int) -> #(BitArray, BitArray) {
+  let size = bit_array.byte_size(bytes)
+  #(
+    should.be_ok(bit_array.slice(bytes, 0, cut)),
+    should.be_ok(bit_array.slice(bytes, cut, size - cut))
+  )
+}
+
+body(events: List(Event)) -> BitArray {
+  events |> list.filter_map(fn(event) {
+    match event {
+      BodyChunk(data) -> Some(data)
+      _ -> None
+    }
+  }) |> bit_array.concat
+}
+
+structure(events: List(Event)) -> List(Event) {
+  list.filter(events, fn(event) {
+    match event {
+      BodyChunk(_) -> False
+      _ -> True
+    }
+  })
+}
+
+/// Body events may be split at different boundaries, but their bytes, heads,
+/// trailers, message order, and final parser state must agree for every cut.
+check_splits(bytes: BitArray) {
+  let #(expected, _) = parse(bytes)
+  loop cut in list.range(0, bit_array.byte_size(bytes) + 1) {
+    let #(first, second) = parts(bytes, cut)
+    let #(a, parser) = parse(first)
+    let #(b, parser) = should.be_ok(http1.feed(parser, second))
+    let found = list.concat(a, b)
+    should.equal(body(found), body(expected))
+    should.equal(structure(found), structure(expected))
+    should.equal(http1.finish(parser), Ok([]))
+  }
+}
+
+test "every two-part split preserves binary fixed bodies and following requests" {
+  check_splits(
+    <<"POST /a HTTP/1.1\r\nHost: example.com\r\nContent-Length: 8\r\n\r\n":utf8, 0, 255, 13, 10, 13, 10, 128, 1, "GET /b HTTP/1.1\r\nHost: x\r\n\r\n":utf8>>
+  )
+}
+
+test "every split preserves chunked bodies, quoted extensions, trailers, and pipelines" {
+  check_splits(
+    <<"POST /a HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n3;kind=\"a;b\"\r\n":utf8, 0, 255, 128, "\r\n2\r\nhi\r\n0\r\nChecksum: yes\r\n\r\nGET /b HTTP/1.1\r\nHost: x\r\n\r\n":utf8>>
+  )
+}
+
+test "bytewise chunks preserve bytes and exactly one end per request" {
+  let bytes = <<"POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n0\r\n\r\n":utf8>>
+  let #(found, parser) = should.be_ok(
+    list.try_fold(
+      list.range(0, bit_array.byte_size(bytes)),
+      #([], http1.requests(http1.default_limits())),
+      fn(acc: #(List(Event), http1.Parser), index: Int) {
+        let byte = should.be_ok(bit_array.slice(bytes, index, 1))
+        let #(events, next) = http1.feed(acc.1, byte)?
+        Ok(#(list.concat(acc.0, events), next))
+      }
+    )
+  )
+  should.equal(body(found), <<"abc":utf8>>)
+  should.equal(list.length(structure(found)), 2)
+  should.equal(http1.finish(parser), Ok([]))
+}
+
+test "equal duplicate and comma-list lengths are accepted but differing values are not" {
+  loop fields in [
+    "Content-Length: 3\r\nContent-Length: 3",
+    "Content-Length: 3, 3",
+    "Content-Length: 003"
+  ] {
+    should.equal(
+      body(
+        parse(
+          <<("POST / HTTP/1.1\r\nHost: x\r\n" + fields + "\r\n\r\nabc"):utf8>>
+        ).0
+      ),
+      <<"abc":utf8>>
+    )
+  }
+  loop length in ["3,4", "3,", "", "+3", "-1", "0x3", "3.0", "3 3"] {
+    let _ = should.be_error(
+      http1.feed(
+        http1.requests(http1.default_limits()),
+        <<(
+          "POST / HTTP/1.1\r\nHost: x\r\nContent-Length: " + length + "\r\n\r\n"
+          ): utf8>>
+      )
+    )
+  }
+}
+
+test "framing headers are case-insensitive and cannot hide behind duplicates" {
+  loop fields in [
+    "content-length: 3\r\nTRANSFER-ENCODING: chunked",
+    "Transfer-Encoding: chunked, chunked",
+    "Transfer-Encoding: chunked, gzip",
+    "Transfer-Encoding: chunked\r\nTransfer-Encoding: chunked",
+    "Transfer-Encoding:"
+  ] {
+    let _ = should.be_error(
+      http1.feed(
+        http1.requests(http1.default_limits()),
+        <<("POST / HTTP/1.1\r\nHost: x\r\n" + fields + "\r\n\r\n"):utf8>>
+      )
+    )
+  }
+  should.equal(
+    should.be_error(
+      http1.feed(
+        http1.requests(http1.default_limits()),
+        <<"POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: gzip, chunked\r\n\r\n":utf8>>
+      )
+    ).status,
+    501
+  )
+}
+
+test "finish refuses every incomplete stage and accepts an unused parser" {
+  should.equal(http1.finish(http1.requests(http1.default_limits())), Ok([]))
+  loop text in [
+    "G",
+    "GET / HTTP/1.1\r\nHost: x\r\n",
+    "POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 2\r\n\r\nx",
+    "POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n1\r\nx",
+    "POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n"
+  ] {
+    let _ = should.be_error(http1.finish(parse(<<text:utf8>>).1))
+  }
+}
+
+test "chunk delimiters, size syntax, and extension grammar are strict" {
+  loop chunk in [
+    "z\r\n",
+    "+1\r\n",
+    "1 \r\n",
+    "1;\r\n",
+    "1;x=\r\n",
+    "1;x=\"open\r\n",
+    "1;x=two words\r\n",
+    "1;x=one;=two\r\n",
+    "1\r\naXX",
+    "1\na\n"
+  ] {
+    let _ = should.be_error(
+      http1.feed(
+        http1.requests(http1.default_limits()),
+        <<(
+          "POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n" + chunk
+          ): utf8>>
+      )
+    )
+  }
+}
+
+test "forbidden trailer fields cannot alter framing or routing" {
+  loop field in [
+    "Content-Length",
+    "Transfer-Encoding",
+    "Host",
+    "Connection",
+    "Authorization"
+  ] {
+    let _ = should.be_error(
+      http1.feed(
+        http1.requests(http1.default_limits()),
+        <<(
+          "POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n" + field + ": x\r\n\r\n"
+          ): utf8>>
+      )
+    )
+  }
+}
+
+test "header limits apply to metadata rather than a large body in the same feed" {
+  let bytes = <<"POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 1000\r\n\r\n":utf8, (
+    string.repeat("a", 1000)
+    ): utf8>>
+  let #(events, _) = should.be_ok(
+    http1.feed(http1.requests(http1.Limits(64, 80, 3, 10)), bytes)
+  )
+  should.equal(bit_array.byte_size(body(events)), 1000)
+  let _ = should.be_error(
+    http1.feed(http1.requests(http1.Limits(64, 32, 3, 10)), bytes)
+  )
+}
+
+test "limits also apply while headers and extensions are incomplete" {
+  let parser = http1.requests(http1.Limits(32, 60, 3, 4))
+  should.equal(
+    should.be_error(
+      http1.feed(parser, <<("GET /" + string.repeat("a", 40)):utf8>>)
+    ).status,
+    414
+  )
+  should.equal(
+    should.be_error(
+      http1.feed(
+        parser,
+        <<("GET / HTTP/1.1\r\nHost: x\r\nX: " + string.repeat("a", 60)):utf8>>
+      )
+    ).status,
+    431
+  )
+  let _ = should.be_error(
+    http1.feed(
+      parser,
+      <<"POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n1;long=value\r\n":utf8>>
+    )
+  )
+}
+
+test "HTTP 1.0 framing and keep-alive rules differ from HTTP 1.1" {
+  let events = parse(
+    <<"GET / HTTP/1.0\r\nConnection: keep-alive\r\n\r\n":utf8>>
+  ).0
+  let assert [RequestHead(_, _, _, _, _, _, True, _), MessageEnd] = events
+  let _ = should.be_error(
+    http1.feed(
+      http1.requests(http1.default_limits()),
+      <<"POST / HTTP/1.0\r\nTransfer-Encoding: chunked\r\n\r\n":utf8>>
+    )
+  )
+}
+
+test "request targets, tokens, and Host fields reject malformed envelopes" {
+  loop text in [
+    "GET /a b HTTP/1.1\r\nHost: x\r\n\r\n",
+    "GE(T / HTTP/1.1\r\nHost: x\r\n\r\n",
+    "GET /#x HTTP/1.1\r\nHost: x\r\n\r\n",
+    "GET nonsense HTTP/1.1\r\nHost: x\r\n\r\n",
+    "GET / HTTP/1.1\r\nHost: user@host\r\n\r\n",
+    "GET / HTTP/1.1\r\nHost: x:bad\r\n\r\n",
+    "GET / HTTP/1.1\r\nHost: x:70000\r\n\r\n",
+    "GET / HTTP/1.1\r\nHost: \r\n\r\n"
+  ] {
+    let _ = should.be_error(
+      http1.feed(http1.requests(http1.default_limits()), <<text:utf8>>)
+    )
+  }
+}
+
+test "ordinary targets, IPv6 Host and opaque header octets remain accepted" {
+  loop text in [
+    "OPTIONS * HTTP/1.1\r\nHost: x\r\n\r\n",
+    "CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n",
+    "GET http://example.com/a HTTP/1.1\r\nHost: ignored.example\r\n\r\n",
+    "GET / HTTP/1.1\r\nHost: [::1]:8080\r\n\r\n"
+  ] {
+    let _ = parse(<<text:utf8>>)
+  }
+  let assert [RequestHead(_, _, _, headers, _, _, _, _), ..] = parse(
+    <<"GET / HTTP/1.1\r\nHost: x\r\nX: ":utf8, 255, "\r\n\r\n":utf8>>
+  ).0
+  should.equal(list.last(headers), Some(#("x", "ÿ")))
+}
+
+test "non-byte input is an error rather than a match failure" {
+  let _ = should.be_error(
+    http1.feed(http1.requests(http1.default_limits()), <<1:size(1)>>)
+  )
+}
+
+test "response serialisation refuses injection, bad lengths, and forbidden framing" {
+  loop headers in [
+    [#("x", "ok\r\ninjected: yes")],
+    [#("bad name", "x")],
+    [#("Content-Length", "-1")],
+    [#("Content-Length", "1"), #("Transfer-Encoding", "chunked")],
+    [#("Content-Length", "1"), #("content-length", "2")]
+  ] {
+    let _ = should.be_error(
+      http1.checked_response_head(http1.Version.Http11, 200, headers)
+    )
+  }
+  let _ = should.be_error(
+    http1.checked_response_head(
+      http1.Version.Http11,
+      204,
+      [#("content-length", "0")]
+    )
+  )
+  let _ = should.be_error(
+    http1.checked_response_head(http1.Version.Http11, 99, [])
+  )
+  should.equal(
+    http1.response_head(http1.Version.Http10, 299, []),
+    <<"HTTP/1.0 299 \r\n\r\n":utf8>>
+  )
+  should.equal(
+    http1.last_chunk([#("checksum", "yes")]),
+    <<"0\r\nchecksum: yes\r\n\r\n":utf8>>
+  )
+}
+
+test "every possible name octet agrees with the RFC tchar alphabet" {
+  let allowed = string.to_list(
+    "!#$%&'*+-.^_`|~0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
+  )
+  loop code in list.range(0, 256) {
+    let result = http1.feed(
+      http1.requests(http1.default_limits()),
+      <<"GET / HTTP/1.1\r\nHost: x\r\n":utf8, code, ": value\r\n\r\n":utf8>>
+    )
+    match list.contains(allowed, code) {
+      True -> {
+        let _ = should.be_ok(result)
+        Nil
+      }
+      False -> {
+        let _ = should.be_error(result)
+        Nil
+      }
+    }
+  }
+}
+
+test "every field-value octet preserves the HTTP control-character rule" {
+  loop code in list.range(0, 256) {
+    let result = http1.feed(
+      http1.requests(http1.default_limits()),
+      <<"GET / HTTP/1.1\r\nHost: x\r\nX: ":utf8, code, "\r\n\r\n":utf8>>
+    )
+    match code == 9 || (code >= 32 && code != 127) {
+      True -> {
+        let _ = should.be_ok(result)
+        Nil
+      }
+      False -> {
+        let _ = should.be_error(result)
+        Nil
+      }
+    }
+  }
+}
+
+test "OWS removes only SP and HTAB while retaining Unicode and opaque values" {
+  loop value in ["", " ", "\t \t", "  abc\t ", " \tCafé\t", " kept "] {
+    let assert [RequestHead(_, _, _, headers, _, _, _, _), ..] = parse(
+      <<("GET / HTTP/1.1\r\nHost: x\r\nX: " + value + "\r\n\r\n"):utf8>>
+    ).0
+    let expected = match value {
+      "" -> ""
+      " " -> ""
+      "\t \t" -> ""
+      "  abc\t " -> "abc"
+      " \tCafé\t" -> "Café"
+      _ -> value
+    }
+    should.equal(list.last(headers), Some(#("x", expected)))
+  }
+}
+
+test "seven-byte scan boundaries preserve line endings and reject every bare break alignment" {
+  loop padding in list.range(0, 7) {
+    let fill = string.repeat("a", padding)
+    check_splits(
+      <<(
+        "GET / HTTP/1.1\r\nHost: x\r\nX: " + fill + string.repeat("b", 18) + "\r\n\r\n"
+        ): utf8>>
+    )
+    loop separator in ["\r", "\n"] {
+      let malformed = "GET / HTTP/1.1\r\nHost: x\r\nX: " + fill + separator + "injected: yes\r\n\r\n"
+      let _ = should.be_error(
+        http1.feed(http1.requests(http1.default_limits()), <<malformed:utf8>>)
+      )
+    }
+  }
+}
+
+test "single-pass request metadata retains field order and repeated field semantics" {
+  let text = "POST / HTTP/1.1\r\nHost: x\r\nX-First: one\r\nContent-Length: 3\r\nConnection: keep-alive\r\nX-Second: two\r\nContent-Length: 3\r\nConnection: close\r\nExpect: 100-continue\r\n\r\nabc"
+  let assert [RequestHead(_, _, _, fields, Some(3), False, False, True), ..] = parse(
+    <<text:utf8>>
+  ).0
+  should.equal(
+    fields,
+    [
+      #("host", "x"),
+      #("x-first", "one"),
+      #("content-length", "3"),
+      #("connection", "keep-alive"),
+      #("x-second", "two"),
+      #("content-length", "3"),
+      #("connection", "close"),
+      #("expect", "100-continue")
+    ]
+  )
+  check_splits(<<text:utf8>>)
+}
+
+test "repeated transfer encodings preserve their wire order" {
+  loop fields in [
+    "Transfer-Encoding: chunked\r\nTransfer-Encoding: gzip",
+    "Transfer-Encoding: gzip\r\nTransfer-Encoding: chunked"
+  ] {
+    let problem = should.be_error(
+      http1.feed(
+        http1.requests(http1.default_limits()),
+        <<("POST / HTTP/1.1\r\nHost: x\r\n" + fields + "\r\n\r\n"):utf8>>
+      )
+    )
+    should.equal(
+      problem.status,
+      match string.starts_with(fields, "Transfer-Encoding: chunked") {
+        True -> 400
+        False -> 501
+      }
+    )
+  }
+}

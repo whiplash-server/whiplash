@@ -1,0 +1,76 @@
+// SPDX-License-Identifier: Apache-2.0
+module body_test
+
+import poke/should
+import whiplash/body
+import pooka/otp
+import pooka/bit_array
+
+// Wire expectations are literal: SSE field injection and line endings are
+// protocol behaviour, not a copy of the encoder's implementation.
+test "SSE encodes line endings and optional fields without changing event data" {
+  let event = body.Event(
+    "one\r\ntwo\rthree\n",
+    Some("7"),
+    Some("note"),
+    Some(1500)
+  )
+  should.equal(
+    body.encode_event(event),
+    Ok(
+      <<"id: 7\nevent: note\nretry: 1500\ndata: one\ndata: two\ndata: three\ndata: \n\n":utf8>>
+    )
+  )
+  should.equal(body.encode_event(body.event("")), Ok(<<"data: \n\n":utf8>>))
+  should.equal(body.comment("one\r\ntwo"), <<": one\n: two\n\n":utf8>>)
+}
+
+test "SSE field values cannot inject lines and retry must be nonnegative" {
+  loop event in [
+    body.Event("data", Some("one\ntwo"), None, None),
+    body.Event("data", None, Some("one\rtwo"), None),
+    body.Event("data", Some("\u{0}"), None, None),
+    body.Event("data", None, None, Some(-1))
+  ] {
+    let _ = should.be_error(body.encode_event(event))
+  }
+}
+
+test "Output splits large producers into bounded mailbox chunks" {
+  let received: otp.Subject(BitArray) = otp.new_subject()
+  let output = body.Output(fn(bytes) {
+    otp.send(received, bytes)
+    Ok(Nil)
+  })
+  let _ = should.be_ok(output.send(<<0x55:size(1200000)>>))
+  let first = should.be_some(otp.receive(received, 100))
+  let second = should.be_some(otp.receive(received, 100))
+  let third = should.be_some(otp.receive(received, 100))
+  should.equal(bit_array.byte_size(first), 65536)
+  should.equal(bit_array.byte_size(second), 65536)
+  should.equal(bit_array.byte_size(third), 18928)
+  should.equal(<<first:bits, second:bits, third:bits>>, <<0x55:size(1200000)>>)
+  should.equal(otp.receive(received, 0), None)
+  let _ = should.be_error(output.send(<<1:size(1)>>))
+  let _ = should.be_ok(output.send(<<>>))
+  should.equal(otp.receive(received, 0), None)
+}
+
+test "Output supports event dispatch and heartbeat comments" {
+  let received: otp.Subject(BitArray) = otp.new_subject()
+  let output = body.Output(fn(bytes) {
+    otp.send(received, bytes)
+    Ok(Nil)
+  })
+  let _ = should.be_ok(output.event(body.event("hello")))
+  let _ = should.be_ok(output.heartbeat("keepalive"))
+  should.equal(otp.receive(received, 100), Some(<<"data: hello\n\n":utf8>>))
+  should.equal(otp.receive(received, 100), Some(<<": keepalive\n\n":utf8>>))
+}
+
+test "file sources reject absent paths and directories before opening a response" {
+  let _ = should.be_error(
+    body.file("test/support/missing.bin", "application/octet-stream")
+  )
+  let _ = should.be_error(body.file("test/support", "application/octet-stream"))
+}

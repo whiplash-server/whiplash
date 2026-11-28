@@ -1,0 +1,304 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//// The TLS 1.3 handshake against RFC 8448 section 3, "Simple 1-RTT
+//// Handshake": its keys, messages and every secret of the schedule.
+
+module tls_test
+
+import poke/should
+import pooka/bit_array
+import pooka/int
+import pooka/list
+import whiplash/quic/tls
+import pooka/string
+
+_hex(digits: String) -> BitArray {
+  _pairs(string.graphemes(digits), [])
+}
+
+_pairs(rest: List(String), acc: List(BitArray)) -> BitArray {
+  match rest {
+    [high, low, ..more] -> {
+      let byte = should.be_ok(int.parse_base(high + low, 16))
+      _pairs(more, list.prepend(acc, <<byte:8>>))
+    }
+    _ -> bit_array.concat(list.reverse(acc))
+  }
+}
+
+test "RFC 8448: the x25519 key pairs and their shared secret" {
+  let #(server_public, _) = tls.key_pair(
+    _hex("b1580eeadf6dd589b8ef4f2d5652578cc810e9980191ec8d058308cea216a21e")
+  )
+  should.equal(
+    server_public,
+    _hex("c9828876112095fe66762bdbf7c672e156d6cc253b833df1dd69b1b04e751f0f")
+  )
+  let #(client_public, _) = tls.key_pair(
+    _hex("49af42ba7f7994852d713ef2784bcbcaa7911de26adc5642cb634540e7ea5005")
+  )
+  should.equal(
+    client_public,
+    _hex("99381de560e4bd43d23d8e435a7dbafeb3c06e51c13cae4d5413691e529aaf2c")
+  )
+  should.equal(
+    tls.shared_secret(
+      _hex("99381de560e4bd43d23d8e435a7dbafeb3c06e51c13cae4d5413691e529aaf2c"),
+      _hex("b1580eeadf6dd589b8ef4f2d5652578cc810e9980191ec8d058308cea216a21e")
+    ),
+    Ok(_hex("8bd4054fb55b9d63fdfbacf9f04b9f0d35e6d63f537563efd46272900f89492d"))
+  )
+}
+
+test "RFC 8448: the ClientHello is read" {
+  let hello = should.be_ok(
+    tls.parse_client_hello(
+      _hex(
+        "010000c00303cb34ecb1e78163ba1c38c6dacb196a6dffa21a8d9912ec18a2ef6283024dece7000006130113031302010000910000000b0009000006736572766572ff01000100000a00140012001d0017001800190100010101020103010400230000003300260024001d002099381de560e4bd43d23d8e435a7dbafeb3c06e51c13cae4d5413691e529aaf2c002b0003020304000d0020001e040305030603020308040805080604010501060102010402050206020202002d00020101001c00024001"
+      )
+    )
+  )
+  should.equal(hello.ciphers, [0x1301, 0x1303, 0x1302])
+  should.equal(hello.server_name, Some("server"))
+  should.equal(hello.versions, [0x0304])
+  should.equal(
+    hello.key_shares,
+    [
+      #(
+        0x001d,
+        _hex("99381de560e4bd43d23d8e435a7dbafeb3c06e51c13cae4d5413691e529aaf2c")
+      )
+    ]
+  )
+  should.equal(hello.session_id, <<>>)
+  should.be_true(list.contains(hello.signatures, 0x0804))
+}
+
+test "RFC 8448: the ServerHello is written byte for byte" {
+  let expected = _hex(
+    "020000560303a6af06a4121860dc5e6e60249cd34c95930c8ac5cb1434dac155772ed3e2692800130100002e00330024001d0020c9828876112095fe66762bdbf7c672e156d6cc253b833df1dd69b1b04e751f0f002b00020304"
+  )
+  let assert <<_:size(48), random:bytes-size(32), _:bits>> = expected
+  should.equal(
+    tls.server_hello(
+      random,
+      <<>>,
+      _hex("c9828876112095fe66762bdbf7c672e156d6cc253b833df1dd69b1b04e751f0f")
+    ),
+    expected
+  )
+}
+
+test "RFC 8448: the transcript hash after the hellos" {
+  should.equal(
+    tls.transcript_hash(
+      <<_hex(
+        "010000c00303cb34ecb1e78163ba1c38c6dacb196a6dffa21a8d9912ec18a2ef6283024dece7000006130113031302010000910000000b0009000006736572766572ff01000100000a00140012001d0017001800190100010101020103010400230000003300260024001d002099381de560e4bd43d23d8e435a7dbafeb3c06e51c13cae4d5413691e529aaf2c002b0003020304000d0020001e040305030603020308040805080604010501060102010402050206020202002d00020101001c00024001"
+        ): bits, _hex(
+          "020000560303a6af06a4121860dc5e6e60249cd34c95930c8ac5cb1434dac155772ed3e2692800130100002e00330024001d0020c9828876112095fe66762bdbf7c672e156d6cc253b833df1dd69b1b04e751f0f002b00020304"
+        ): bits>>
+    ),
+    _hex("860c06edc07858ee8e78f0e7428c58edd6b43f2ca3e6e95f02ed063cf0e1cad8")
+  )
+}
+
+test "RFC 8448: the key schedule, secret by secret" {
+  let handshake = tls.handshake_secret(
+    _hex("8bd4054fb55b9d63fdfbacf9f04b9f0d35e6d63f537563efd46272900f89492d")
+  )
+  should.equal(
+    handshake,
+    _hex("1dc826e93606aa6fdc0aadc12f741b01046aa6b99f691ed221a9f0ca043fbeac")
+  )
+  should.equal(
+    tls.derive_secret(
+      handshake,
+      "c hs traffic",
+      _hex("860c06edc07858ee8e78f0e7428c58edd6b43f2ca3e6e95f02ed063cf0e1cad8")
+    ),
+    _hex("b3eddb126e067f35a780b3abf45e2d8f3b1a950738f52e9600746a0e27a55a21")
+  )
+  should.equal(
+    tls.derive_secret(
+      handshake,
+      "s hs traffic",
+      _hex("860c06edc07858ee8e78f0e7428c58edd6b43f2ca3e6e95f02ed063cf0e1cad8")
+    ),
+    _hex("b67b7d690cc16c4e75e54213cb2d37b4e9c912bcded9105d42befd59d391ad38")
+  )
+  let master = tls.master_secret(handshake)
+  should.equal(
+    master,
+    _hex("18df06843d13a08bf2a449844c5f8a478001bc4d4c627984d5a41da8d0402919")
+  )
+  should.equal(
+    tls.derive_secret(
+      master,
+      "c ap traffic",
+      _hex("9608102a0f1ccc6db6250b7b7e417b1a000eaada3daae4777a7686c9ff83df13")
+    ),
+    _hex("9e40646ce79a7f9dc05af8889bce6552875afa0b06df0087f792ebb7c17504a5")
+  )
+  should.equal(
+    tls.derive_secret(
+      master,
+      "s ap traffic",
+      _hex("9608102a0f1ccc6db6250b7b7e417b1a000eaada3daae4777a7686c9ff83df13")
+    ),
+    _hex("a11af9f05531f856ad47116b45a950328204b4f44bfb6b3a4b4f1f3fcb631643")
+  )
+  should.equal(
+    tls.finished_key(
+      _hex("b67b7d690cc16c4e75e54213cb2d37b4e9c912bcded9105d42befd59d391ad38")
+    ),
+    _hex("008d3b66f816ea559f96b537e885c31fc068bf492c652f01f288a1d8cdc19fc8")
+  )
+}
+
+test "messages are framed with their type and 24-bit length" {
+  let assert <<8, length:size(24), body:bits>> = tls.encrypted_extensions(
+    "h3",
+    <<1, 2>>
+  )
+  should.equal(bit_array.byte_size(body), length)
+  // ALPN "h3" and the transport parameters, as extensions 16 and 0x39.
+  should.equal(
+    body,
+    <<0, 15, 0, 16, 0, 5, 0, 3, 2, "h3":utf8, 0, 0x39, 0, 2, 1, 2>>
+  )
+  should.equal(tls.finished(<<1, 2, 3>>), <<20, 0, 0, 3, 1, 2, 3>>)
+  should.equal(
+    tls.certificate([<<9, 9>>]),
+    <<11, 0, 0, 11, 0, 0, 0, 7, 0, 0, 2, 9, 9, 0, 0>>
+  )
+  let assert Some(#(20, message, <<7>>)) = tls.next_message(
+    <<20, 0, 0, 3, 1, 2, 3, 7>>
+  )
+  should.equal(message, <<20, 0, 0, 3, 1, 2, 3>>)
+  should.equal(tls.next_message(<<20, 0, 0, 3, 1>>), None)
+}
+
+test "a ClientHello without TLS 1.3, ALPN h3 or transport parameters is refused" {
+  let identity = should.be_ok(
+    tls.load_identity("test/support/cert.pem", "test/support/key.pem")
+  )
+  let problem = should.be_error(
+    tls.respond(
+      _hex(
+        "010000c00303cb34ecb1e78163ba1c38c6dacb196a6dffa21a8d9912ec18a2ef6283024dece7000006130113031302010000910000000b0009000006736572766572ff01000100000a00140012001d0017001800190100010101020103010400230000003300260024001d002099381de560e4bd43d23d8e435a7dbafeb3c06e51c13cae4d5413691e529aaf2c002b0003020304000d0020001e040305030603020308040805080604010501060102010402050206020202002d00020101001c00024001"
+      ),
+      identity,
+      ["h3"],
+      <<>>,
+      0
+    )
+  )
+  // RFC 8448's client offers no QUIC transport parameters.
+  should.equal(problem.alert, 109)
+}
+
+// A QUIC client's hello: TLS 1.3, TLS_AES_128_GCM_SHA256, an x25519 share,
+// ALPN h3 and transport parameters.
+_client_hello(public: BitArray) -> BitArray {
+  let share = <<0x001d:size(16), 32:size(16), public:bits>>
+  let extensions = bit_array.concat([
+    <<10:size(16), 4:size(16), 2:size(16), 0x001d:size(16)>>,
+    <<13:size(16), 4:size(16), 2:size(16), 0x0804:size(16)>>,
+    <<16:size(16), 5:size(16), 3:size(16), 2, "h3":utf8>>,
+    <<43:size(16), 3:size(16), 2, 0x0304:size(16)>>,
+    <<51:size(16), 38:size(16), 36:size(16), share:bits>>,
+    <<0x39:size(16), 3:size(16), 1, 1, 7>>
+  ])
+  let body = <<0x03, 0x03, 0:size(256), 0, 2:size(16), 0x1301:size(16), 1, 0, (
+    bit_array.byte_size(extensions)
+    ): size(16), extensions: bits>>
+  <<1, (bit_array.byte_size(body)):size(24), body:bits>>
+}
+
+test "a whole handshake: the client derives the same secrets and Finished" {
+  let identity = should.be_ok(
+    tls.load_identity("test/support/cert.pem", "test/support/key.pem")
+  )
+  let #(client_public, client_private) = tls.key_pair(<<>>)
+  let hello = _client_hello(client_public)
+  let flight = should.be_ok(
+    tls.respond(hello, identity, ["h3"], <<1, 2, 3>>, 0)
+  )
+  should.equal(flight.protocol, "h3")
+  // The client reads the ServerHello's share and derives the same secrets.
+  let assert <<2, _:size(24), 0x03, 0x03, _:bytes-size(32), 0, 0x1301:size(16), 0, _:size(
+    16
+    ), 51: size(16), _: size(16), 0x001d: size(16), 32: size(16), server_public: bytes - size(
+      32
+    ), _: bits>> = flight.initial
+  let shared = should.be_ok(tls.shared_secret(server_public, client_private))
+  let handshake = tls.handshake_secret(shared)
+  let hello_hash = tls.transcript_hash(<<hello:bits, flight.initial:bits>>)
+  should.equal(
+    tls.derive_secret(handshake, "c hs traffic", hello_hash),
+    flight.client_handshake
+  )
+  should.equal(
+    tls.derive_secret(handshake, "s hs traffic", hello_hash),
+    flight.server_handshake
+  )
+  // CertificateVerify signs the transcript up to the Certificate.
+  let assert Some(#(8, extensions, rest)) = tls.next_message(flight.handshake)
+  let assert Some(#(11, chain, rest)) = tls.next_message(rest)
+  let assert Some(#(15, verify, _)) = tls.next_message(rest)
+  let assert <<15, _:size(24), scheme:size(16), size:size(16), signature:bytes-size(
+    size
+  )>> = verify
+  let assert [leaf, ..] = identity.chain
+  should.be_true(
+    tls.verify_signature(
+      scheme,
+      leaf,
+      tls.transcript_hash(
+        <<hello:bits, flight.initial:bits, extensions:bits, chain:bits>>
+      ),
+      signature
+    )
+  )
+  // The server's Finished covers everything before it.
+  let #(before, server_finished) = _split_last(flight.handshake)
+  let expected = tls.verify_data(
+    flight.server_handshake,
+    tls.transcript_hash(<<hello:bits, flight.initial:bits, before:bits>>)
+  )
+  should.equal(server_finished, tls.finished(expected))
+  // And the client's Finished is the one the server expects.
+  let full = tls.transcript_hash(
+    <<hello:bits, flight.initial:bits, flight.handshake:bits>>
+  )
+  should.be_true(
+    tls.client_finished(
+      flight,
+      tls.finished(tls.verify_data(flight.client_handshake, full))
+    )
+  )
+  should.be_false(tls.client_finished(flight, tls.finished(<<0:size(256)>>)))
+}
+
+// Split a run of handshake messages into everything but the last, and it.
+_split_last(bytes: BitArray) -> #(BitArray, BitArray) {
+  _split(bytes, <<>>)
+}
+
+_split(bytes: BitArray, before: BitArray) -> #(BitArray, BitArray) {
+  let assert Some(#(_, message, rest)) = tls.next_message(bytes)
+  match rest {
+    <<>> -> #(before, message)
+    _ -> _split(rest, <<before:bits, message:bits>>)
+  }
+}
+
+test "CertificateVerify signs 64 spaces, the context string, a zero and the hash" {
+  let content = tls.certificate_verify_content(<<1, 2>>)
+  should.equal(bit_array.byte_size(content), 64 + 33 + 1 + 2)
+  let assert <<0x20, 0x20, _:bytes-size(62), "TLS 1.3, server CertificateVerify":utf8, 0, 1, 2>> = content
+  should.be_true(list.all(list.range(0, 64), fn(i: Int) {
+    let assert <<_:bytes-size(i), octet, _:bits>> = content
+    octet == 0x20
+  }))
+}

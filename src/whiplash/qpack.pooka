@@ -1,0 +1,1034 @@
+//// QPACK, HPACK's cousin for HTTP/3 (RFC 9204).
+////
+//// HTTP/3 streams arrive out of order, so the dynamic table is filled on
+//// its own unidirectional encoder stream, and each field section says how
+//// many insertions it needs. A section that needs more than have arrived is
+//// blocked until they do.
+////
+//// Integers and Huffman coding are HPACK's, from `whiplash/hpack`. Both
+//// directions use the dynamic table: `Decoder` follows the peer's encoder,
+//// blocked sections included, and `Encoder` fills a table for the peer from
+//// fields worth repeating, referencing only what the peer has acknowledged.
+
+// SPDX-License-Identifier: Apache-2.0
+
+module qpack
+
+import whiplash/hpack.{Field}
+import whiplash/qpack/static
+import pooka/bit
+import pooka/bit_array
+import pooka/int
+import pooka/list
+import pooka/dict.{Dict}
+import pooka/string
+
+/// Why a field section or an encoder instruction was refused:
+/// QPACK_DECOMPRESSION_FAILED, QPACK_ENCODER_STREAM_ERROR or
+/// QPACK_DECODER_STREAM_ERROR (section 6).
+class QpackError(code: Int, message: String)
+
+/// An instruction on the encoder stream (section 4.3).
+class Instruction {}
+
+class SetCapacity(capacity: Int) is Instruction
+
+class InsertWithNameReference(static: Bool, index: Int, value: String) is Instruction
+
+class InsertWithLiteralName(name: String, value: String) is Instruction
+
+class Duplicate(index: Int) is Instruction
+
+/// An instruction on the decoder stream (section 4.4).
+class Acknowledgement {}
+
+class SectionAcknowledgement(stream: Int) is Acknowledgement
+
+class StreamCancellation(stream: Int) is Acknowledgement
+
+class InsertCountIncrement(increment: Int) is Acknowledgement
+
+/// The decoder's dynamic table and what it has been told.
+/// Original sizes survive non-UTF-8-to-text conversion (RFC 9204 3.2.1).
+class Entry(name: String, value: String, name_size: Int, value_size: Int)
+
+class _Parsed(instruction: Instruction, name_size: Int, value_size: Int)
+
+class Decoder(
+  entries: List(Entry),
+  size: Int,
+  capacity: Int,
+  max_capacity: Int,
+  insert_count: Int,
+  max_blocked: Int
+)
+
+/// A field section, decoded, or waiting for insertions.
+class Decoded {}
+
+class Fields(fields: List(Field)) is Decoded
+
+class Blocked(required_insert_count: Int) is Decoded
+
+/// A decoder allowed `max_capacity` octets of dynamic table and
+/// `max_blocked` blocked streams.
+decoder(max_capacity: Int, max_blocked: Int) -> Decoder {
+  Decoder([], 0, 0, max_capacity, 0, max_blocked)
+}
+
+/// The `index`th entry of the static table, from 0 to 98 (Appendix A).
+static_entry(index: Int) -> Option(#(String, String)) {
+  static.entry(index)
+}
+
+/// Decode one field section from a request or push stream.
+decode_section(decoder: Decoder, stream: Int, section: BitArray) -> Result(
+  #(Decoded, List(Acknowledgement)),
+  QpackError
+) {
+  match _section(decoder, stream, section) {
+    Ok(value) -> Ok(value)
+    Error(problem) -> Error(QpackError(0x200, problem.message))
+  }
+}
+
+/// Read instructions from the encoder stream, and apply them.
+receive_instructions(decoder: Decoder, bytes: BitArray) -> Result(
+  #(Decoder, BitArray),
+  QpackError
+) {
+  match bytes {
+    <<>> -> Ok(#(decoder, <<>>))
+    _ -> match _instruction(bytes)? {
+      None -> Ok(#(decoder, bytes))
+      Some(#(instruction, rest)) -> receive_instructions(
+        _apply(decoder, instruction)?,
+        rest
+      )
+    }
+  }
+}
+
+/// Encode a field section using only the static table and literals: no
+/// encoder stream, never blocking. This is what a server needs first.
+encode_static(fields: List(Field)) -> BitArray {
+  <<0, 0, _encode_fields(fields, <<>>):bits>>
+}
+
+/// One decoder-stream instruction's bytes.
+encode_acknowledgement(acknowledgement: Acknowledgement) -> BitArray {
+  match acknowledgement {
+    SectionAcknowledgement(stream) -> hpack.encode_integer(stream, 7, 128)
+    StreamCancellation(stream) -> hpack.encode_integer(stream, 6, 64)
+    InsertCountIncrement(increment) -> {
+      let assert True = increment > 0
+      hpack.encode_integer(increment, 6, 0)
+    }
+  }
+}
+
+/// One encoder-stream instruction's bytes.
+encode_instruction(instruction: Instruction) -> BitArray {
+  match instruction {
+    SetCapacity(capacity) -> hpack.encode_integer(capacity, 5, 32)
+    Duplicate(index) -> hpack.encode_integer(index, 5, 0)
+    InsertWithNameReference(static, index, value) -> {
+      let flags = match static {
+        True -> 192
+        False -> 128
+      }
+      <<hpack.encode_integer(index, 6, flags):bits, _literal(value):bits>>
+    }
+    InsertWithLiteralName(name, value) -> {
+      let bytes = <<name:utf8>>
+      <<hpack.encode_integer(bit_array.byte_size(bytes), 5, 64):bits, bytes:bits, _literal(
+        value
+        ): bits>>
+    }
+  }
+}
+
+/// Required Insert Count from its encoded form (section 4.5.1.1).
+decode_required_insert_count(encoded: Int, max_entries: Int, total_inserts: Int) -> Result(
+  Int,
+  QpackError
+) {
+  match _required(encoded, max_entries, total_inserts) {
+    Ok(value) -> Ok(value)
+    Error(problem) -> Error(QpackError(0x200, problem.message))
+  }
+}
+
+_required(encoded: Int, max_entries: Int, total_inserts: Int) -> Result(
+  Int,
+  QpackError
+) {
+  match encoded {
+    0 -> Ok(0)
+    _ -> {
+      let range = max_entries * 2
+      let _ = _require(
+        max_entries > 0 && encoded <= range && encoded > 0 && total_inserts >= 0,
+        "invalid Required Insert Count"
+      )?
+      let maximum = total_inserts + max_entries
+      let wrapped = maximum - maximum % range
+      let required = wrapped + encoded - 1
+      let required = match required > maximum {
+        True -> {
+          let _ = _require(
+            required > range,
+            "impossible Required Insert Count wrap"
+          )?
+          Ok(required - range)
+        }
+        False -> Ok(required)
+      }?
+      let _ = _require(
+        required > 0,
+        "Required Insert Count zero must encode as zero"
+      )?
+      Ok(required)
+    }
+  }
+}
+
+_require(condition: Bool, message: String) -> Result(Nil, QpackError) {
+  match condition {
+    True -> Ok(Nil)
+    False -> Error(QpackError(0x201, message))
+  }
+}
+
+// The encoder stream is incremental: None means retain this instruction's
+// entire prefix, not an error and not a partially applied table mutation.
+_integer(bytes: BitArray, prefix: Int) -> Result(
+  Option(#(Int, BitArray)),
+  QpackError
+) {
+  let mask = _power(prefix, 1) - 1
+  match bytes {
+    <<first, rest:bytes>> -> match bit.and(first, mask) {
+      value if value < mask -> Ok(Some(#(value, rest)))
+      value -> _more(rest, value, 1, 0)
+    }
+    _ -> Ok(None)
+  }
+}
+
+_more(bytes: BitArray, value: Int, scale: Int, count: Int) -> Result(
+  Option(#(Int, BitArray)),
+  QpackError
+) {
+  let _ = _require(count < 9, "QPACK integer is too large")?
+  match bytes {
+    <<first, rest:bytes>> -> {
+      let value = value + bit.and(first, 127) * scale
+      let _ = _require(
+        value <= 4611686018427387903,
+        "QPACK integer exceeds 62 bits"
+      )?
+      match first < 128 {
+        True -> Ok(Some(#(value, rest)))
+        False -> _more(rest, value, scale * 128, count + 1)
+      }
+    }
+    _ -> Ok(None)
+  }
+}
+
+_power(bits: Int, value: Int) -> Int {
+  match bits {
+    0 -> value
+    _ -> _power(bits - 1, value * 2)
+  }
+}
+
+_int(bytes: BitArray, prefix: Int) -> Result(#(Int, BitArray), QpackError) {
+  match _integer(bytes, prefix)? {
+    Some(value) -> Ok(value)
+    None -> Error(QpackError(0x200, "truncated field-section integer"))
+  }
+}
+
+_string(bytes: BitArray, prefix: Int, huffman_bit: Int) -> Result(
+  Option(#(String, BitArray, Int)),
+  QpackError
+) {
+  match _integer(bytes, prefix)? {
+    None -> Ok(None)
+    Some(#(length, rest)) -> match rest {
+      <<value:size(length)-bytes, tail:bytes>> -> {
+        let assert <<first, _:bytes>> = bytes
+        let decoded = match bit.and(first, huffman_bit) != 0 {
+          False -> Ok(value)
+          True -> match hpack.huffman_decode_bytes(value) {
+            Ok(text) -> Ok(text)
+            Error(problem) -> Error(QpackError(0x201, problem.message))
+          }
+        }?
+        Ok(Some(#(_text(decoded), tail, bit_array.byte_size(decoded))))
+      }
+      _ -> Ok(None)
+    }
+  }
+}
+
+_str(bytes: BitArray, prefix: Int, huffman_bit: Int) -> Result(
+  #(String, BitArray),
+  QpackError
+) {
+  match _string(bytes, prefix, huffman_bit)? {
+    Some(#(value, rest, _)) -> Ok(#(value, rest))
+    None -> Error(QpackError(0x200, "truncated field-section string"))
+  }
+}
+
+_text(bytes: BitArray) -> String {
+  match bit_array.to_string(bytes) {
+    Ok(text) -> text
+    Error(_) -> {
+      let assert Ok(text) = bit_array.to_string(_latin1(bytes, <<>>))
+      text
+    }
+  }
+}
+
+_latin1(bytes: BitArray, acc: BitArray) -> BitArray {
+  match bytes {
+    <<byte, rest:bytes>> if byte < 128 -> _latin1(rest, <<acc:bits, byte>>)
+    <<byte, rest:bytes>> -> {
+      let assert Ok(high) = int.divide(byte, 64)
+      _latin1(rest, <<acc:bits, high + 192, byte % 64 + 128>>)
+    }
+    _ -> acc
+  }
+}
+
+_literal(value: String) -> BitArray {
+  let bytes = <<value:utf8>>
+  <<hpack.encode_integer(bit_array.byte_size(bytes), 7, 0):bits, bytes:bits>>
+}
+
+_get_entry(decoder: Decoder, static: Bool, index: Int) -> Result(
+  Entry,
+  QpackError
+) {
+  let entry = match static {
+    True -> match static_entry(index) {
+      Some(#(name, value)) -> Some(
+        Entry(
+          name,
+          value,
+          bit_array.byte_size(<<name:utf8>>),
+          bit_array.byte_size(<<value:utf8>>)
+        )
+      )
+      None -> None
+    }
+    False -> list.at(decoder.entries, index)
+  }
+  match entry {
+    Some(entry) -> Ok(entry)
+    None -> Error(QpackError(0x201, "table reference is unavailable"))
+  }
+}
+
+_entry(decoder: Decoder, static: Bool, index: Int) -> Result(
+  #(String, String),
+  QpackError
+) {
+  let entry = _get_entry(decoder, static, index)?
+  Ok(#(entry.name, entry.value))
+}
+
+_instruction(bytes: BitArray) -> Result(
+  Option(#(_Parsed, BitArray)),
+  QpackError
+) {
+  let assert <<first, _:bytes>> = bytes
+  match first {
+    value if value >= 128 -> match _integer(bytes, 6)? {
+      None -> Ok(None)
+      Some(#(index, rest)) -> match _string(rest, 7, 128)? {
+        None -> Ok(None)
+        Some(#(value, rest, size)) -> Ok(
+          Some(
+            #(
+              _Parsed(
+                InsertWithNameReference(bit.and(first, 64) != 0, index, value),
+                0,
+                size
+              ),
+              rest
+            )
+          )
+        )
+      }
+    }
+    value if value >= 64 -> match _string(bytes, 5, 32)? {
+      None -> Ok(None)
+      Some(#(name, rest, name_size)) -> match _string(rest, 7, 128)? {
+        None -> Ok(None)
+        Some(#(value, rest, value_size)) -> Ok(
+          Some(
+            #(
+              _Parsed(InsertWithLiteralName(name, value), name_size, value_size),
+              rest
+            )
+          )
+        )
+      }
+    }
+    value if value >= 32 -> match _integer(bytes, 5)? {
+      None -> Ok(None)
+      Some(#(size, rest)) -> Ok(Some(#(_Parsed(SetCapacity(size), 0, 0), rest)))
+    }
+    _ -> match _integer(bytes, 5)? {
+      None -> Ok(None)
+      Some(#(index, rest)) -> Ok(Some(#(_Parsed(Duplicate(index), 0, 0), rest)))
+    }
+  }
+}
+
+_apply(decoder: Decoder, parsed: _Parsed) -> Result(Decoder, QpackError) {
+  match parsed.instruction {
+    SetCapacity(capacity) -> {
+      let _ = _require(
+        capacity <= decoder.max_capacity && capacity >= 0,
+        "capacity exceeds the configured maximum"
+      )?
+      let #(entries, size) = _fit(decoder.entries, capacity, [], 0)
+      Ok(
+        Decoder(
+          entries,
+          size,
+          capacity,
+          decoder.max_capacity,
+          decoder.insert_count,
+          decoder.max_blocked
+        )
+      )
+    }
+    InsertWithLiteralName(name, value) -> _insert(
+      decoder,
+      Entry(name, value, parsed.name_size, parsed.value_size)
+    )
+    InsertWithNameReference(static, index, value) -> {
+      let entry = _get_entry(decoder, static, index)?
+      _insert(
+        decoder,
+        Entry(entry.name, value, entry.name_size, parsed.value_size)
+      )
+    }
+    Duplicate(index) -> {
+      let entry = _get_entry(decoder, False, index)?
+      _insert(decoder, entry)
+    }
+  }
+}
+
+_size(entry: Entry) -> Int {
+  entry.name_size + entry.value_size + 32
+}
+
+_insert(decoder: Decoder, entry: Entry) -> Result(Decoder, QpackError) {
+  let _ = _require(
+    _size(entry) <= decoder.capacity,
+    "entry exceeds the dynamic table capacity"
+  )?
+  let #(entries, size) = _fit(
+    [entry, ..decoder.entries],
+    decoder.capacity,
+    [],
+    0
+  )
+  Ok(
+    Decoder(
+      entries,
+      size,
+      decoder.capacity,
+      decoder.max_capacity,
+      decoder.insert_count + 1,
+      decoder.max_blocked
+    )
+  )
+}
+
+_fit(entries: List(Entry), capacity: Int, kept: List(Entry), size: Int) -> #(
+  List(Entry),
+  Int
+) {
+  match entries {
+    [] -> #(list.reverse(kept), size)
+    [entry, ..rest] -> match size + _size(entry) <= capacity {
+      False -> #(list.reverse(kept), size)
+      True -> _fit(rest, capacity, [entry, ..kept], size + _size(entry))
+    }
+  }
+}
+
+_section(decoder: Decoder, stream: Int, bytes: BitArray) -> Result(
+  #(Decoded, List(Acknowledgement)),
+  QpackError
+) {
+  let #(encoded, rest) = _int(bytes, 8)?
+  let assert Ok(max_entries) = int.divide(decoder.max_capacity, 32)
+  let required = decode_required_insert_count(
+    encoded,
+    max_entries,
+    decoder.insert_count
+  )?
+  let #(delta, fields) = _int(rest, 7)?
+  let assert <<first, _:bytes>> = rest
+  let base = match first >= 128 {
+    False -> required + delta
+    True -> required - delta - 1
+  }
+  let _ = _require(base >= 0, "negative field-section base")?
+  match required > decoder.insert_count {
+    True -> {
+      let _ = _require(
+        decoder.max_blocked > 0,
+        "blocked section without a blocked-stream allowance"
+      )?
+      Ok(#(Blocked(required), []))
+    }
+    False -> {
+      let fields = _fields(decoder, fields, required, base, [], -1)?
+      let acknowledgements: List(Acknowledgement) = match required {
+        0 -> []
+        _ -> [SectionAcknowledgement(stream)]
+      }
+      Ok(#(Fields(fields), acknowledgements))
+    }
+  }
+}
+
+_dynamic(decoder: Decoder, absolute: Int, required: Int) -> Result(
+  #(String, String),
+  QpackError
+) {
+  let _ = _require(
+    absolute >= 0 && absolute < required && absolute < decoder.insert_count,
+    "dynamic reference exceeds Required Insert Count"
+  )?
+  _entry(decoder, False, decoder.insert_count - absolute - 1)
+}
+
+_fields(
+  decoder: Decoder,
+  bytes: BitArray,
+  required: Int,
+  base: Int,
+  acc: List(Field),
+  largest: Int
+) -> Result(List(Field), QpackError) {
+  match bytes {
+    <<>> -> {
+      let _ = _require(
+        largest + 1 == required,
+        "Required Insert Count does not match its references"
+      )?
+      Ok(list.reverse(acc))
+    }
+    <<first, _:bytes>> -> {
+      let #(field, rest, reference) = match first {
+        value if value >= 128 -> {
+          let #(index, rest) = _int(bytes, 6)?
+          let static = bit.and(first, 64) != 0
+          let absolute = base - index - 1
+          let #(name, value) = match static {
+            True -> _entry(decoder, True, index)
+            False -> _dynamic(decoder, absolute, required)
+          }?
+          Ok(#(Field(name, value, False), rest, match static {
+            True -> -1
+            False -> absolute
+          }))
+        }
+        value if value >= 64 -> {
+          let #(index, rest) = _int(bytes, 4)?
+          let static = bit.and(first, 16) != 0
+          let absolute = base - index - 1
+          let #(name, _) = match static {
+            True -> _entry(decoder, True, index)
+            False -> _dynamic(decoder, absolute, required)
+          }?
+          let #(value, rest) = _str(rest, 7, 128)?
+          Ok(#(Field(name, value, bit.and(first, 32) != 0), rest, match static {
+            True -> -1
+            False -> absolute
+          }))
+        }
+        value if value >= 32 -> {
+          let #(name, rest) = _str(bytes, 3, 8)?
+          let #(value, rest) = _str(rest, 7, 128)?
+          Ok(#(Field(name, value, bit.and(first, 16) != 0), rest, -1))
+        }
+        value if value >= 16 -> {
+          let #(index, rest) = _int(bytes, 4)?
+          let absolute = base + index
+          let #(name, value) = _dynamic(decoder, absolute, required)?
+          Ok(#(Field(name, value, False), rest, absolute))
+        }
+        _ -> {
+          let #(index, rest) = _int(bytes, 3)?
+          let absolute = base + index
+          let #(name, _) = _dynamic(decoder, absolute, required)?
+          let #(value, rest) = _str(rest, 7, 128)?
+          Ok(#(Field(name, value, bit.and(first, 8) != 0), rest, absolute))
+        }
+      }?
+      _fields(
+        decoder,
+        rest,
+        required,
+        base,
+        [field, ..acc],
+        int.max(reference, largest)
+      )
+    }
+    _ -> Error(QpackError(0x200, "QPACK input must contain whole bytes"))
+  }
+}
+
+_encode_fields(fields: List(Field), bytes: BitArray) -> BitArray {
+  match fields {
+    [] -> bytes
+    [field, ..rest] -> {
+      let exact = match field.never_index {
+        True -> None
+        False -> _find(field.name, Some(field.value), 0)
+      }
+      let encoded = match exact {
+        Some(index) -> hpack.encode_integer(index, 6, 192)
+        None -> {
+          let flags = match field.never_index {
+            True -> 32
+            False -> 0
+          }
+          match _find(field.name, None, 0) {
+            Some(index) -> <<hpack.encode_integer(index, 4, 80 + flags):bits, _literal(
+              field.value
+              ): bits>>
+            None -> {
+              let name = <<field.name:utf8>>
+              let flags = match field.never_index {
+                True -> 48
+                False -> 32
+              }
+              <<hpack.encode_integer(bit_array.byte_size(name), 3, flags):bits, name:bits, _literal(
+                field.value
+                ): bits>>
+            }
+          }
+        }
+      }
+      _encode_fields(rest, <<bytes:bits, encoded:bits>>)
+    }
+  }
+}
+
+_find(name: String, value: Option(String), index: Int) -> Option(Int) {
+  match static_entry(index) {
+    None -> None
+    Some(#(key, found)) -> match key == name && (
+      value == None || value == Some(found)
+    ) {
+      True -> Some(index)
+      False -> _find(name, value, index + 1)
+    }
+  }
+}
+
+/// Incremental decoder-stream instructions. Retain returned bytes when an
+/// integer crosses a delivery boundary; malformed encodings use error 0x202.
+decode_acknowledgements(bytes: BitArray) -> Result(
+  #(List(Acknowledgement), BitArray),
+  QpackError
+) {
+  match _acknowledgements(bytes, []) {
+    Ok(value) -> Ok(value)
+    Error(problem) -> Error(QpackError(0x202, problem.message))
+  }
+}
+
+_acknowledgements(bytes: BitArray, acc: List(Acknowledgement)) -> Result(
+  #(List(Acknowledgement), BitArray),
+  QpackError
+) {
+  match bytes {
+    <<>> -> Ok(#(list.reverse(acc), <<>>))
+    <<first, _:bytes>> -> {
+      let prefix = match first >= 128 {
+        True -> 7
+        False -> 6
+      }
+      match _integer(bytes, prefix)? {
+        None -> Ok(#(list.reverse(acc), bytes))
+        Some(#(value, rest)) -> {
+          let instruction: Acknowledgement = match first {
+            n if n >= 128 -> SectionAcknowledgement(value)
+            n if n >= 64 -> StreamCancellation(value)
+            _ -> InsertCountIncrement(value)
+          }
+          let _ = _require(
+            first >= 64 || value > 0,
+            "zero Insert Count Increment"
+          )?
+          _acknowledgements(rest, [instruction, ..acc])
+        }
+      }
+    }
+    _ -> Error(QpackError(0x202, "decoder stream must contain whole bytes"))
+  }
+}
+
+// --- the encoder's dynamic table ----------------------------------------------------------
+
+/// This end's encoder: the dynamic table it fills for the peer's decoder
+/// (RFC 9204 section 2.1). Sections reference only entries the peer has
+/// acknowledged, so they never block. Entries are newest first, with their
+/// sizes; `inserted` counts every insertion, `known` is the Known Received
+/// Count, and `sections` holds, per stream, the Required Insert Count and the
+/// oldest entry referenced of each section not yet acknowledged (oldest
+/// first). Entries they reference are never evicted.
+class Encoder(
+  capacity: Int,
+  max_entries: Int,
+  entries: List(#(String, String, Int)),
+  size: Int,
+  inserted: Int,
+  known: Int,
+  sections: Dict(Int, List(#(Int, Int)))
+)
+
+/// An encoder with no dynamic table, until the peer allows one.
+encoder() -> Encoder {
+  Encoder(0, 0, [], 0, 0, 0, dict.empty())
+}
+
+/// The peer's SETTINGS_QPACK_MAX_TABLE_CAPACITY arrived: use up to 4 KiB of
+/// it. Returns the encoder-stream instruction that sets the capacity, empty
+/// when the peer allows no table.
+use_capacity(encoder: Encoder, maximum: Int) -> #(Encoder, BitArray) {
+  let capacity = int.min(maximum, 4096)
+  match capacity > 0 {
+    False -> #(encoder, <<>>)
+    True -> #(
+      Encoder(
+        capacity,
+        _quotient(maximum, 32),
+        encoder.entries,
+        encoder.size,
+        encoder.inserted,
+        encoder.known,
+        encoder.sections
+      ),
+      encode_instruction(SetCapacity(capacity))
+    )
+  }
+}
+
+/// Encode a field section for `stream`. Fields the peer has in its table
+/// already (acknowledged) are one indexed line; others are literals, and
+/// fields worth remembering are inserted for later sections. Returns the
+/// section, the encoder-stream instructions to send first, and the encoder.
+///
+/// ```pooka
+/// let #(section, instructions, encoder) = qpack.encode_section(encoder, 0, fields)
+/// ```
+encode_section(encoder: Encoder, stream: Int, fields: List(Field)) -> #(
+  BitArray,
+  BitArray,
+  Encoder
+) {
+  let #(lines, refs, instructions, encoder) = _section_lines(
+    encoder,
+    fields,
+    [],
+    [],
+    <<>>
+  )
+  match refs {
+    [] -> #(
+      <<0, 0, bit_array.concat(
+        list.map(list.reverse(lines), fn(line: #(Int, BitArray)) { line.1 })
+        ): bits>>,
+      instructions,
+      encoder
+    )
+    _ -> {
+      let assert Some(newest) = list.reduce(refs, int.max)
+      let assert Some(oldest) = list.reduce(refs, int.min)
+      let required = newest + 1
+      // Base is the Required Insert Count; each reference is relative to it.
+      let bytes = bit_array.concat(
+        list.map(list.reverse(lines), fn(line: #(Int, BitArray)) {
+          match line.0 {
+            -1 -> line.1
+            absolute -> hpack.encode_integer(required - 1 - absolute, 6, 128)
+          }
+        })
+      )
+      let encoded = required % (2 * encoder.max_entries) + 1
+      let pending = encoder.sections.get_or(stream, [])
+      #(
+        <<hpack.encode_integer(encoded, 8, 0):bits, 0, bytes:bits>>,
+        instructions,
+        Encoder(
+          encoder.capacity,
+          encoder.max_entries,
+          encoder.entries,
+          encoder.size,
+          encoder.inserted,
+          encoder.known,
+          encoder.sections.insert(
+            stream,
+            list.append(pending, #(required, oldest))
+          )
+        )
+      )
+    }
+  }
+}
+
+// Each line is a dynamic reference (its absolute index, bytes filled in once
+// the base is known) or finished bytes (-1).
+_section_lines(
+  encoder: Encoder,
+  fields: List(Field),
+  lines: List(#(Int, BitArray)),
+  refs: List(Int),
+  instructions: BitArray
+) -> #(List(#(Int, BitArray)), List(Int), BitArray, Encoder) {
+  match fields {
+    [] -> #(lines, refs, instructions, encoder)
+    [field, ..rest] -> match _acknowledged(encoder, field) {
+      Some(absolute) -> _section_lines(
+        encoder,
+        rest,
+        [#(absolute, <<>>), ..lines],
+        [absolute, ..refs],
+        instructions
+      )
+      None -> {
+        let line = _encode_fields([field], <<>>)
+        let #(encoder, inserted) = _maybe_insert(encoder, field, refs)
+        _section_lines(
+          encoder,
+          rest,
+          [#(-1, line), ..lines],
+          refs,
+          <<instructions:bits, inserted:bits>>
+        )
+      }
+    }
+  }
+}
+
+// The absolute index of an entry equal to the field that the peer has
+// acknowledged.
+_acknowledged(encoder: Encoder, field: Field) -> Option(Int) {
+  match field.never_index {
+    True -> None
+    False -> _find_entry(
+      encoder.entries,
+      field.name,
+      field.value,
+      encoder.inserted - 1,
+      encoder.known
+    )
+  }
+}
+
+_find_entry(
+  entries: List(#(String, String, Int)),
+  name: String,
+  value: String,
+  absolute: Int,
+  known: Int
+) -> Option(Int) {
+  match entries {
+    [] -> None
+    [#(n, v, _), ..rest] -> match n == name && v == value && absolute < known {
+      True -> Some(absolute)
+      False -> _find_entry(rest, name, value, absolute - 1, known)
+    }
+  }
+}
+
+// Fields that change from response to response, or must not be stored.
+_volatile(name: String) -> Bool {
+  list.contains(
+    [
+      "date",
+      "content-length",
+      "last-modified",
+      "etag",
+      "age",
+      "expires",
+      "set-cookie",
+      "cookie",
+      "authorization",
+      "content-range",
+    ],
+    name
+  ) || string.starts_with(name, ":")
+}
+
+// Insert a field the table does not hold, if it fits after evicting entries
+// no unacknowledged section references (nor this section, `refs`).
+_maybe_insert(encoder: Encoder, field: Field, refs: List(Int)) -> #(
+  Encoder,
+  BitArray
+) {
+  let name_size = bit_array.byte_size(<<field.name:utf8>>)
+  let value_size = bit_array.byte_size(<<field.value:utf8>>)
+  let size = name_size + value_size + 32
+  let held = _find_any(encoder.entries, field.name, field.value)
+  match field.never_index || held || _volatile(field.name) || encoder.capacity == 0 || size > _quotient(
+    encoder.capacity,
+    4
+  ) {
+    True -> #(encoder, <<>>)
+    False -> {
+      // Entries at or above this absolute index must stay.
+      let floor = list.fold(
+        encoder.sections.values(),
+        int.min(encoder.inserted, encoder.known),
+        fn(low: Int, pending: List(#(Int, Int))) {
+          list.fold(pending, low, fn(low: Int, section: #(Int, Int)) {
+            int.min(low, section.1)
+          })
+        }
+      )
+      let floor = list.fold(refs, floor, int.min)
+      match _evict(
+        list.reverse(encoder.entries),
+        encoder.size,
+        encoder.capacity - size,
+        encoder.inserted - list.length(encoder.entries),
+        floor
+      ) {
+        None -> #(encoder, <<>>)
+        Some(#(kept, used)) -> {
+          let instruction = match _find(field.name, None, 0) {
+            Some(index) -> InsertWithNameReference(True, index, field.value)
+            None -> InsertWithLiteralName(field.name, field.value)
+          }
+          #(
+            Encoder(
+              encoder.capacity,
+              encoder.max_entries,
+              [#(field.name, field.value, size), ..list.reverse(kept)],
+              used + size,
+              encoder.inserted + 1,
+              encoder.known,
+              encoder.sections
+            ),
+            encode_instruction(instruction)
+          )
+        }
+      }
+    }
+  }
+}
+
+_find_any(entries: List(#(String, String, Int)), name: String, value: String) -> Bool {
+  list.any(entries, fn(entry: #(String, String, Int)) {
+    entry.0 == name && entry.1 == value
+  })
+}
+
+// Evict from the oldest end (`oldest` first, absolute index `first`) until
+// `size` fits in `room`; None if that would evict an entry at or above
+// `floor`.
+_evict(
+  oldest: List(#(String, String, Int)),
+  size: Int,
+  room: Int,
+  first: Int,
+  floor: Int
+) -> Option(#(List(#(String, String, Int)), Int)) {
+  match size <= room {
+    True -> Some(#(oldest, size))
+    False -> match oldest {
+      [] -> None
+      [entry, ..rest] -> match first >= floor {
+        True -> None
+        False -> _evict(rest, size - entry.2, room, first + 1, floor)
+      }
+    }
+  }
+}
+
+/// Apply the peer decoder's instructions (RFC 9204 section 4.4): a Section
+/// Acknowledgement settles a stream's oldest section, a Stream Cancellation
+/// all of them, an Insert Count Increment raises the Known Received Count.
+/// Acknowledging what was never sent is QPACK_DECODER_STREAM_ERROR.
+acknowledge(encoder: Encoder, acknowledgements: List(Acknowledgement)) -> Result(
+  Encoder,
+  QpackError
+) {
+  match acknowledgements {
+    [] -> Ok(encoder)
+    [first, ..rest] -> {
+      let encoder = match first {
+        SectionAcknowledgement(stream) -> match encoder.sections.get(stream) {
+          Some([#(required, _), ..later]) -> Ok(
+            Encoder(
+              encoder.capacity,
+              encoder.max_entries,
+              encoder.entries,
+              encoder.size,
+              encoder.inserted,
+              int.max(encoder.known, required),
+              match later {
+                [] -> encoder.sections.delete(stream)
+                _ -> encoder.sections.insert(stream, later)
+              }
+            )
+          )
+          _ -> Error(
+            QpackError(0x202, "Section Acknowledgement for no section")
+          )
+        }
+        StreamCancellation(stream) -> Ok(
+          Encoder(
+            encoder.capacity,
+            encoder.max_entries,
+            encoder.entries,
+            encoder.size,
+            encoder.inserted,
+            encoder.known,
+            encoder.sections.delete(stream)
+          )
+        )
+        InsertCountIncrement(increment) -> match encoder.known + increment > encoder.inserted {
+          True -> Error(
+            QpackError(0x202, "Insert Count Increment beyond the insertions")
+          )
+          False -> Ok(
+            Encoder(
+              encoder.capacity,
+              encoder.max_entries,
+              encoder.entries,
+              encoder.size,
+              encoder.inserted,
+              encoder.known + increment,
+              encoder.sections
+            )
+          )
+        }
+      }?
+      acknowledge(encoder, rest)
+    }
+  }
+}
+
+_quotient(value: Int, divisor: Int) -> Int {
+  let assert Ok(quotient) = int.divide(value, divisor)
+  quotient
+}

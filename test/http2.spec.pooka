@@ -1,0 +1,719 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//// HTTP/2 against RFC 9113. The tests follow h2spec's sections, so a
+//// failure in h2spec has a unit test to reproduce it in.
+
+module http2_test
+
+import poke/should
+import pooka/bit_array
+import whiplash/hpack
+import whiplash/http2.{
+  Continuation, Data, ErrorCode, Goaway, Headers, Ping, Request,
+  RstStream, Setting, SettingsFrame, StreamReset, Unknown, WindowUpdate
+}
+import pooka/list
+
+/// GET http / as an HPACK block, from RFC 7541 C.4.1, without :authority.
+_get() -> BitArray {
+  <<0x82, 0x86, 0x84>>
+}
+
+/// A server connection that has read the preface and the client's empty
+/// SETTINGS.
+_connected() -> http2.Connection {
+  let #(connection, _) = http2.server(http2.server_settings())
+  let opening = bit_array.append(
+    http2.preface(),
+    http2.encode_frame(SettingsFrame(False, []))
+  )
+  let #(_, _, ready) = should.be_ok(http2.receive(connection, opening))
+  ready
+}
+
+_receive(frames: List(http2.Frame)) -> Result(
+  #(List(http2.Event), BitArray, http2.Connection),
+  #(http2.Http2Error, BitArray)
+) {
+  http2.receive(
+    _connected(),
+    bit_array.concat(list.map(frames, http2.encode_frame))
+  )
+}
+
+_connection_error(frames: List(http2.Frame)) -> ErrorCode {
+  let #(problem, _) = should.be_error(_receive(frames))
+  problem.code
+}
+
+// --- frames (section 4.1 and 6) ----------------------------------------------------------
+
+test "frames as bytes" {
+  should.equal(
+    http2.encode_frame(SettingsFrame(False, [])),
+    <<0, 0, 0, 0x04, 0x00, 0, 0, 0, 0>>
+  )
+  should.equal(
+    http2.encode_frame(SettingsFrame(True, [])),
+    <<0, 0, 0, 0x04, 0x01, 0, 0, 0, 0>>
+  )
+  should.equal(
+    http2.encode_frame(WindowUpdate(0, 1)),
+    <<0, 0, 4, 0x08, 0, 0, 0, 0, 0, 0, 0, 0, 1>>
+  )
+  should.equal(
+    http2.encode_frame(Ping(True, <<1, 2, 3, 4, 5, 6, 7, 8>>)),
+    <<0, 0, 8, 0x06, 0x01, 0, 0, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8>>
+  )
+  should.equal(
+    http2.encode_frame(Data(1, True, <<"Joe!":utf8>>)),
+    <<0, 0, 4, 0x00, 0x01, 0, 0, 0, 1, "Joe!":utf8>>
+  )
+  should.equal(
+    http2.encode_frame(Headers(1, True, True, _get())),
+    <<0, 0, 3, 0x01, 0x05, 0, 0, 0, 1, 0x82, 0x86, 0x84>>
+  )
+}
+
+test "every frame survives encoding and decoding" {
+  let frames = [
+    Data(3, False, <<"x":utf8>>),
+    Headers(5, False, True, _get()),
+    RstStream(7, ErrorCode.Cancel),
+    SettingsFrame(False, [Setting(0x3, 100), Setting(0x8, 1)]),
+    Ping(False, <<0:64>>),
+    Goaway(9, ErrorCode.NoError, <<>>),
+    WindowUpdate(1, 1024),
+    Continuation(1, True, <<0x82>>)
+  ]
+  loop frame in frames {
+    should.equal(
+      http2.decode_frame(http2.encode_frame(frame), 16384),
+      Ok(Some(#(frame, <<>>)))
+    )
+  }
+}
+
+test "a partial frame waits for more bytes" {
+  should.equal(
+    http2.decode_frame(<<0, 0, 4, 0x00, 0x01, 0, 0, 0, 1, "Jo":utf8>>, 16384),
+    Ok(None)
+  )
+}
+
+test "padded DATA and HEADERS lose their padding" {
+  let padded = <<0, 0, 6, 0x00, 0x09, 0, 0, 0, 1, 0x02, "abc":utf8, 0, 0>>
+  should.equal(
+    http2.decode_frame(padded, 16384),
+    Ok(Some(#(Data(1, True, <<"abc":utf8>>), <<>>)))
+  )
+}
+
+test "frames of unknown types are kept, to be ignored" {
+  let assert Ok(Some(#(Unknown(0xfa, 0, 0, <<>>), _))) = http2.decode_frame(
+    <<0, 0, 0, 0xfa, 0, 0, 0, 0, 0>>,
+    16384
+  )
+}
+
+// --- h2spec 3.5: the preface -------------------------------------------------------------
+
+test "3.5 the server's preface is a SETTINGS frame" {
+  let #(_, opening) = http2.server(http2.server_settings())
+  let assert Ok(Some(#(SettingsFrame(False, _), _))) = http2.decode_frame(
+    opening,
+    16384
+  )
+}
+
+test "3.5 an invalid preface is a PROTOCOL_ERROR" {
+  let #(connection, _) = http2.server(http2.server_settings())
+  let #(problem, _) = should.be_error(
+    http2.receive(connection, <<"GET / HTTP/1.1\r\n\r\n":utf8>>)
+  )
+  should.equal(problem.code, ErrorCode.ProtocolError)
+}
+
+test "3.5 the client's SETTINGS is acknowledged" {
+  let #(connection, _) = http2.server(http2.server_settings())
+  let #(_, reply, _) = should.be_ok(
+    http2.receive(
+      connection,
+      bit_array.append(
+        http2.preface(),
+        http2.encode_frame(SettingsFrame(False, []))
+      )
+    )
+  )
+  should.equal(reply, http2.encode_frame(SettingsFrame(True, [])))
+}
+
+// --- h2spec 4: frames and their sizes ----------------------------------------------------
+
+test "4.2 a frame over SETTINGS_MAX_FRAME_SIZE is a FRAME_SIZE_ERROR" {
+  let assert Error(problem) = http2.decode_frame(
+    <<0, 0x40, 0x01, 0x00, 0x00, 0, 0, 0, 1, 0:size(131080)>>,
+    16384
+  )
+  should.equal(problem.code, ErrorCode.FrameSizeError)
+}
+
+test "4.3 a header block that does not decode is a COMPRESSION_ERROR" {
+  should.equal(
+    _connection_error([Headers(1, True, True, <<0x80>>)]),
+    ErrorCode.CompressionError
+  )
+}
+
+// --- h2spec 5: streams ---------------------------------------------------------------------
+
+test "5.1 DATA on an idle stream is a PROTOCOL_ERROR" {
+  should.equal(
+    _connection_error([Data(1, True, <<>>)]),
+    ErrorCode.ProtocolError
+  )
+}
+
+test "5.1 DATA after END_STREAM is STREAM_CLOSED" {
+  let #(events, reply, _) = should.be_ok(
+    _receive([Headers(1, True, True, _get()), Data(1, True, <<"x":utf8>>)])
+  )
+  should.be_true(
+    list.contains(events, StreamReset(1, ErrorCode.StreamClosed)) || bit_array.byte_size(
+      reply
+    ) > 0
+  )
+}
+
+test "5.1.1 even and decreasing stream identifiers are a PROTOCOL_ERROR" {
+  should.equal(
+    _connection_error([Headers(2, True, True, _get())]),
+    ErrorCode.ProtocolError
+  )
+  should.equal(
+    _connection_error(
+      [Headers(5, True, True, _get()), Headers(3, True, True, _get())]
+    ),
+    ErrorCode.ProtocolError
+  )
+}
+
+test "5.1.2 streams over SETTINGS_MAX_CONCURRENT_STREAMS are refused" {
+  let opened = list.map(list.range(0, 101), fn(i: Int) {
+    Headers(i * 2 + 1, False, True, _get())
+  })
+  let #(events, _, _) = should.be_ok(_receive(opened))
+  should.be_true(
+    list.contains(events, StreamReset(201, ErrorCode.RefusedStream))
+  )
+}
+
+test "5.4.1 a connection error sends GOAWAY" {
+  let #(_, goodbye) = should.be_error(_receive([Data(1, True, <<>>)]))
+  let assert Ok(Some(#(Goaway(0, ErrorCode.ProtocolError, _), _))) = http2.decode_frame(
+    goodbye,
+    16384
+  )
+}
+
+// --- h2spec 6: frame definitions -------------------------------------------------------------
+
+test "6.1 DATA on stream 0 is a PROTOCOL_ERROR" {
+  should.equal(
+    _connection_error([Data(0, True, <<>>)]),
+    ErrorCode.ProtocolError
+  )
+}
+
+test "6.2 HEADERS on stream 0 is a PROTOCOL_ERROR" {
+  should.equal(
+    _connection_error([Headers(0, True, True, _get())]),
+    ErrorCode.ProtocolError
+  )
+}
+
+test "6.4 RST_STREAM on an idle stream is a PROTOCOL_ERROR" {
+  should.equal(
+    _connection_error([RstStream(1, ErrorCode.Cancel)]),
+    ErrorCode.ProtocolError
+  )
+}
+
+test "6.5 a SETTINGS ACK with a payload is a FRAME_SIZE_ERROR" {
+  let #(problem, _) = should.be_error(
+    http2.receive(
+      _connected(),
+      <<0, 0, 6, 0x04, 0x01, 0, 0, 0, 0, 0, 3, 0, 0, 0, 1>>
+    )
+  )
+  should.equal(problem.code, ErrorCode.FrameSizeError)
+}
+
+test "6.5.2 invalid settings values" {
+  should.equal(
+    _connection_error([SettingsFrame(False, [Setting(0x2, 2)])]),
+    ErrorCode.ProtocolError
+  )
+  should.equal(
+    _connection_error([SettingsFrame(False, [Setting(0x4, 2147483648)])]),
+    ErrorCode.FlowControlError
+  )
+  should.equal(
+    _connection_error([SettingsFrame(False, [Setting(0x5, 16383)])]),
+    ErrorCode.ProtocolError
+  )
+}
+
+test "6.5.3 unknown settings are ignored and acknowledged" {
+  let #(_, reply, _) = should.be_ok(
+    _receive([SettingsFrame(False, [Setting(0xff, 1)])])
+  )
+  should.equal(reply, http2.encode_frame(SettingsFrame(True, [])))
+}
+
+test "6.7 PING is answered with the same payload" {
+  let #(_, reply, _) = should.be_ok(
+    _receive([Ping(False, <<"h2spec!!":utf8>>)])
+  )
+  should.equal(reply, http2.encode_frame(Ping(True, <<"h2spec!!":utf8>>)))
+}
+
+test "6.9 a WINDOW_UPDATE of 0 is a PROTOCOL_ERROR; overflowing 2^31-1 a FLOW_CONTROL_ERROR" {
+  should.equal(_connection_error([WindowUpdate(0, 0)]), ErrorCode.ProtocolError)
+  should.equal(
+    _connection_error([WindowUpdate(0, 2147483647)]),
+    ErrorCode.FlowControlError
+  )
+}
+
+test "6.10 anything between HEADERS and its CONTINUATION is a PROTOCOL_ERROR" {
+  should.equal(
+    _connection_error(
+      [Headers(1, True, False, <<0x82>>), Ping(False, <<0:64>>)]
+    ),
+    ErrorCode.ProtocolError
+  )
+  should.equal(
+    _connection_error(
+      [Headers(1, True, False, <<0x82>>), Continuation(3, True, <<0x86, 0x84>>)]
+    ),
+    ErrorCode.ProtocolError
+  )
+}
+
+test "6.10 HEADERS and CONTINUATION make one request" {
+  let #(events, _, _) = should.be_ok(
+    _receive(
+      [Headers(1, True, False, <<0x82>>), Continuation(1, True, <<0x86, 0x84>>)]
+    )
+  )
+  let assert [Request(1, fields, True)] = events
+  should.equal(list.length(fields), 3)
+}
+
+// --- h2spec 8: HTTP semantics --------------------------------------------------------------
+
+test "8.1.1 uppercase field names and connection-specific fields reset the stream" {
+  let encoder = hpack.encoder(4096)
+  let #(upper, _) = hpack.encode(encoder, [
+    hpack.Field(":method", "GET", False),
+    hpack.Field(":scheme", "http", False),
+    hpack.Field(":path", "/", False),
+    hpack.Field("X-Upper", "1", False)
+  ])
+  let #(events, _, _) = should.be_ok(_receive([Headers(1, True, True, upper)]))
+  should.equal(events, [StreamReset(1, ErrorCode.ProtocolError)])
+}
+
+test "8.3.1 missing or duplicate pseudo-headers reset the stream" {
+  let #(events, _, _) = should.be_ok(
+    _receive([Headers(1, True, True, <<0x82, 0x86>>)])
+  )
+  should.equal(events, [StreamReset(1, ErrorCode.ProtocolError)])
+}
+
+test "8.1.1 a content-length that disagrees with the DATA resets the stream" {
+  let #(block, _) = hpack.encode(hpack.encoder(4096), [
+    hpack.Field(":method", "POST", False),
+    hpack.Field(":scheme", "http", False),
+    hpack.Field(":path", "/echo", False),
+    hpack.Field("content-length", "5", False)
+  ])
+  let #(events, _, _) = should.be_ok(
+    _receive([Headers(1, False, True, block), Data(1, True, <<"abc":utf8>>)])
+  )
+  should.be_true(list.contains(events, StreamReset(1, ErrorCode.ProtocolError)))
+}
+
+// --- flow control (section 5.2 and 6.9) -------------------------------------------------------
+
+test "a response larger than the window waits for WINDOW_UPDATE" {
+  let #(events, _, connection) = should.be_ok(
+    _receive([Headers(1, True, True, _get())])
+  )
+  should.equal(list.length(events), 1)
+  let #(_, connection) = http2.respond(connection, 1, 200, [], False)
+  let connection = http2.send_data(connection, 1, <<0:size(800000)>>, True)
+  let #(sent, connection) = http2.flush(connection)
+  // 65535 bytes of DATA, as frames of 16384 bytes and their 9-byte headers.
+  should.equal(bit_array.byte_size(sent), 65535 + 4 * 9)
+  let #(_, _, connection) = should.be_ok(
+    http2.receive(connection, bit_array.concat([
+      http2.encode_frame(WindowUpdate(0, 34465)),
+      http2.encode_frame(WindowUpdate(1, 34465))
+    ]))
+  )
+  let #(rest, _) = http2.flush(connection)
+  should.equal(bit_array.byte_size(rest), 34465 + 3 * 9)
+}
+
+test "received DATA is acknowledged with WINDOW_UPDATE once half a window is used" {
+  let #(block, _) = hpack.encode(hpack.encoder(4096), [
+    hpack.Field(":method", "POST", False),
+    hpack.Field(":scheme", "http", False),
+    hpack.Field(":path", "/echo", False)
+  ])
+  let chunk = <<0:size(131072)>>
+  let #(events, reply, _) = should.be_ok(
+    _receive([
+      Headers(1, False, True, block),
+      Data(1, False, chunk),
+      Data(1, False, chunk),
+      Data(1, False, chunk)
+    ])
+  )
+  should.equal(list.length(events), 4)
+  // After the second frame the stream window holds 32767 octets, under half
+  // of 65535, and is topped back up; the third frame needs no update. The
+  // connection window (1 MiB) is far from half used.
+  should.equal(reply, http2.encode_frame(WindowUpdate(1, 32768)))
+}
+
+test "the connection window opens to 1 MiB and is refilled once half is used" {
+  let #(_, opening) = http2.server(http2.server_settings())
+  should.be_true(
+    list.contains(_frames_of(opening, []), WindowUpdate(0, 1048576 - 65535))
+  )
+  // Nine streams send 60000 octets each, in frames of 15000. Half of 1 MiB is
+  // passed by the third frame of the ninth stream, at 525000 octets: the
+  // window is refilled by exactly that much.
+  let frames = list.flat_map(list.range(0, 9), fn(index: Int) {
+    let id = index * 2 + 1
+    [Headers(id, False, True, _get()), ..list.map(list.range(0, 4), fn(_) {
+      Data(id, False, <<0:size(120000)>>)
+    })]
+  })
+  let #(_, reply, _) = should.be_ok(_receive(frames))
+  should.be_true(list.contains(_frames_of(reply, []), WindowUpdate(0, 525000)))
+}
+
+_frames_of(bytes: BitArray, acc: List(http2.Frame)) -> List(http2.Frame) {
+  match should.be_ok(http2.decode_frame(bytes, 16384)) {
+    None -> list.reverse(acc)
+    Some(#(frame, rest)) -> _frames_of(rest, [frame, ..acc])
+  }
+}
+
+// --- RFC 8441: extended CONNECT --------------------------------------------------------------
+
+test "the server announces SETTINGS_ENABLE_CONNECT_PROTOCOL" {
+  let #(_, opening) = http2.server(http2.server_settings())
+  let assert Ok(Some(#(SettingsFrame(False, settings), _))) = http2.decode_frame(
+    opening,
+    16384
+  )
+  should.be_true(list.contains(settings, Setting(0x8, 1)))
+}
+
+test "a CONNECT with :protocol is a request" {
+  let #(block, _) = hpack.encode(hpack.encoder(4096), [
+    hpack.Field(":method", "CONNECT", False),
+    hpack.Field(":protocol", "websocket", False),
+    hpack.Field(":scheme", "http", False),
+    hpack.Field(":path", "/chat", False),
+    hpack.Field(":authority", "localhost", False),
+    hpack.Field("sec-websocket-version", "13", False)
+  ])
+  let assert [Request(1, _, False)] = should.be_ok(
+    _receive([Headers(1, False, True, block)])
+  ).0
+}
+
+// --- shutting down (section 6.8) ---------------------------------------------------------------
+
+test "GOAWAY names the last stream accepted" {
+  let #(_, _, connection) = should.be_ok(
+    _receive([Headers(1, True, True, _get()), Headers(3, True, True, _get())])
+  )
+  let #(goodbye, _) = http2.goaway(connection, ErrorCode.NoError)
+  let assert Ok(Some(#(Goaway(3, ErrorCode.NoError, _), _))) = http2.decode_frame(
+    goodbye,
+    16384
+  )
+}
+
+test "6.5.3 only a complete SETTINGS ACK reports acknowledgement" {
+  let connection = _connected()
+  let ack = http2.encode_frame(SettingsFrame(True, []))
+  let assert <<first:size(8)-bytes, last:bits>> = ack
+  let #(events, _, connection) = should.be_ok(http2.receive(connection, first))
+  should.equal(events, [])
+  let #(events, _, _) = should.be_ok(http2.receive(connection, last))
+  should.equal(events, [http2.SettingsAcknowledged()])
+  let #(events, _, _) = should.be_ok(_receive([
+    SettingsFrame(False, []),
+    Ping(False, <<0:size(64)>>)
+  ]))
+  should.equal(events, [])
+}
+
+test "stream state wins over trailer validation after remote END_STREAM" {
+  should.equal(
+    _connection_error([
+      Headers(1, True, True, _get()),
+      Headers(1, True, True, _get())
+    ]),
+    ErrorCode.StreamClosed
+  )
+}
+
+test "decoded header lists and unfinished CONTINUATION blocks have separate budgets" {
+  let #(block, _) = hpack.encode(
+    hpack.encoder(4096),
+    [
+      hpack.Field(":method", "GET", False),
+      hpack.Field(":scheme", "http", False),
+      hpack.Field(":path", "/", False),
+      hpack.Field("x-large", "large", False)
+    ]
+  )
+  let original = http2.server_settings()
+  let limited = http2.Settings(
+    original.header_table_size,
+    original.enable_push,
+    original.max_concurrent_streams,
+    original.initial_window_size,
+    original.max_frame_size,
+    100,
+    original.enable_connect_protocol
+  )
+  let #(connection, _) = http2.server(limited)
+  let #(_, _, connection) = should.be_ok(
+    http2.receive(
+      connection,
+      <<http2.preface():bits, http2.encode_frame(SettingsFrame(False, [])):bits>>
+    )
+  )
+  let #(events, _, _) = should.be_ok(
+    http2.receive(connection, http2.encode_frame(Headers(1, True, True, block)))
+  )
+  should.equal(events, [StreamReset(1, ErrorCode.EnhanceYourCalm)])
+  let fragments = list.map(list.range(0, 17), fn(_) {
+    http2.encode_frame(Continuation(1, False, <<0:size(131072)>>))
+  })
+  let bytes = bit_array.concat(
+    [http2.encode_frame(Headers(1, False, False, <<>>)), ..fragments]
+  )
+  should.equal(
+    should.be_error(http2.receive(_connected(), bytes)).0.code,
+    ErrorCode.EnhanceYourCalm
+  )
+}
+
+manual_connection() -> http2.Connection {
+  let #(connection, _) = http2.server(http2.server_settings())
+  let connection = http2.manual_flow_control(connection)
+  let #(_, _, connection) = should.be_ok(
+    http2.receive(connection, bit_array.concat([
+      http2.preface(),
+      http2.encode_frame(SettingsFrame(False, [])),
+      http2.encode_frame(Headers(1, False, True, _get()))
+    ]))
+  )
+  connection
+}
+
+test "manual stream credit waits for consumption while connection credit remains independent" {
+  let data = http2.encode_frame(Data(1, False, <<0:size(131072)>>))
+  let #(_, reply, connection) = should.be_ok(
+    http2.receive(manual_connection(), <<data:bits, data:bits>>)
+  )
+  // The connection window (1 MiB) needs no update yet; the stream waits.
+  should.equal(reply, <<>>)
+  should.equal(http2.pending_input(connection, 1), 32768)
+  let assert Some(stream) = connection.streams.get(1)
+  should.equal(stream.receive_window, 32767)
+  let #(reply, connection) = should.be_ok(http2.consume(connection, 1, 10000))
+  should.equal(reply, http2.encode_frame(WindowUpdate(1, 10000)))
+  should.equal(http2.pending_input(connection, 1), 22768)
+  // The connection window is charged on arrival, not on consumption.
+  should.equal(connection.receive_window, 1048576 - 32768)
+  let _ = should.be_error(http2.consume(connection, 1, 22769))
+}
+
+test "padding is consumed automatically and never charged to the application twice" {
+  let bytes = <<0, 0, 8, 0, 8, 0, 0, 0, 1, 6, 42, 0:size(48)>>
+  let #(events, reply, connection) = should.be_ok(
+    http2.receive(manual_connection(), bytes)
+  )
+  should.equal(events, [http2.Body(1, <<42>>, False)])
+  should.equal(reply, http2.encode_frame(WindowUpdate(1, 7)))
+  should.equal(http2.pending_input(connection, 1), 1)
+  let #(reply, connection) = should.be_ok(http2.consume(connection, 1, 1))
+  should.equal(reply, http2.encode_frame(WindowUpdate(1, 1)))
+  should.equal(http2.pending_input(connection, 1), 0)
+}
+
+test "resetting a stream discards outstanding application credit" {
+  let #(_, _, connection) = should.be_ok(
+    http2.receive(
+      manual_connection(),
+      http2.encode_frame(Data(1, False, <<1, 2, 3>>))
+    )
+  )
+  let #(_, connection) = http2.reset(connection, 1, ErrorCode.Cancel)
+  should.equal(http2.pending_input(connection, 1), 0)
+  let _ = should.be_error(http2.consume(connection, 1, 3))
+  let #(_, _, connection) = should.be_ok(
+    http2.receive(
+      manual_connection(),
+      http2.encode_frame(Data(1, False, <<1, 2, 3>>))
+    )
+  )
+  let #(_, _, connection) = should.be_ok(
+    http2.receive(
+      connection,
+      http2.encode_frame(RstStream(1, ErrorCode.Cancel))
+    )
+  )
+  should.equal(http2.pending_input(connection, 1), 0)
+}
+
+// --- priorities (RFC 9218) ------------------------------------------------------------------
+
+_request_with(priority: List(hpack.Field)) -> BitArray {
+  let #(block, _) = hpack.encode(hpack.encoder(4096), list.concat(
+    [
+      hpack.Field(":method", "GET", False),
+      hpack.Field(":scheme", "http", False),
+      hpack.Field(":path", "/", False),
+      hpack.Field(":authority", "x", False)
+    ],
+    priority
+  ))
+  block
+}
+
+// Open the streams, each with a response of `size` bytes queued.
+_queued(
+  requests: List(#(Int, List(hpack.Field))),
+  size: Int,
+  extra: List(http2.Frame)
+) -> http2.Connection {
+  let frames = list.concat(
+    list.map(requests, fn(request: #(Int, List(hpack.Field))) {
+      Headers(
+        request.0,
+        True,
+        True,
+        _request_with(request.1)
+      )
+    }),
+    extra
+  )
+  let #(_, _, connection) = should.be_ok(_receive(frames))
+  list.fold(
+    requests,
+    connection,
+    fn(connection: http2.Connection, request: #(Int, List(hpack.Field))) {
+      let #(_, connection) = http2.respond(
+        connection,
+        request.0,
+        200,
+        [],
+        False
+      )
+      http2.send_data(connection, request.0, <<0:size(size * 8)>>, True)
+    }
+  )
+}
+
+// The stream of each DATA frame, in order.
+_data_order(bytes: BitArray, acc: List(Int)) -> List(Int) {
+  match should.be_ok(http2.decode_frame(bytes, 16384)) {
+    None -> list.reverse(acc)
+    Some(#(Data(stream, _, _), rest)) -> _data_order(rest, [stream, ..acc])
+    Some(#(_, rest)) -> _data_order(rest, acc)
+  }
+}
+
+test "lower urgency is served first, non-incremental streams one after another" {
+  let connection = _queued(
+    [
+      #(1, []),
+      #(3, [hpack.Field("priority", "u=1", False)]),
+      #(5, [hpack.Field("priority", "u=5", False)])
+    ],
+    30000,
+    []
+  )
+  should.equal(http2.priority(connection, 3), #(1, False))
+  let #(sent, _) = http2.flush(connection)
+  // 65535 bytes of window: all of 3, all of 1, the start of 5.
+  should.equal(_data_order(sent, []), [3, 3, 1, 1, 5])
+}
+
+test "incremental streams of one urgency share the window a frame at a time" {
+  let connection = _queued(
+    [
+      #(1, [hpack.Field("priority", "u=2, i", False)]),
+      #(3, [hpack.Field("priority", "i=?1, u=2", False)])
+    ],
+    40000,
+    []
+  )
+  let #(sent, _) = http2.flush(connection)
+  should.equal(_data_order(sent, []), [1, 3, 1, 3])
+}
+
+test "PRIORITY_UPDATE changes a stream's priority, before or after it opens" {
+  // Stream 3 is raised before its HEADERS arrive; its own field does not
+  // override the update. Stream 1 is lowered after it opened.
+  let update = fn(stream: Int, value: String) {
+    Unknown(
+      16,
+      0,
+      0,
+      <<0:size(1), stream:size(31), value:utf8>>
+    )
+  }
+  let #(_, _, connection) = should.be_ok(_receive([
+    update(3, "u=0"),
+    Headers(1, True, True, _request_with([])),
+    Headers(
+      3,
+      True,
+      True,
+      _request_with([hpack.Field("priority", "u=6", False)])
+    ),
+    update(1, "u=7")
+  ]))
+  should.equal(http2.priority(connection, 3), #(0, False))
+  should.equal(http2.priority(connection, 1), #(7, False))
+  // Out of range or unknown members leave what was there.
+  let #(_, _, connection) = should.be_ok(
+    http2.receive(connection, http2.encode_frame(update(1, "u=9, x=1")))
+  )
+  should.equal(http2.priority(connection, 1), #(7, False))
+}
+
+test "PRIORITY_UPDATE belongs on stream 0 and must name a stream" {
+  should.equal(
+    _connection_error([Unknown(16, 0, 1, <<0, 0, 0, 1, "u=1":utf8>>)]),
+    ErrorCode.ProtocolError
+  )
+  should.equal(
+    _connection_error([Unknown(16, 0, 0, <<0, 0, 0, 0, "u=1":utf8>>)]),
+    ErrorCode.ProtocolError
+  )
+}

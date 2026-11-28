@@ -1,0 +1,1718 @@
+//// Reading HTTP/1.1 a few bytes at a time, never trusting more than it
+//// should (RFC 9112).
+////
+//// A `Parser` is fed bytes as they arrive, in any pieces, and returns
+//// events: a request's head, chunks of its body, its end, and the next
+//// request when they are pipelined. It is sans-IO, strict where RFC 9112
+//// says ambiguity leads to request smuggling, and limited where an endless
+//// header could exhaust memory.
+////
+//// The serialiser writes response heads, chunked bodies and trailers.
+
+// SPDX-License-Identifier: Apache-2.0
+
+module http1
+
+import pooka/bit_array
+import pooka/int
+import pooka/list
+import pooka/string
+
+/// The HTTP version of a message.
+enum Version {
+  Http10,
+  Http11
+}
+
+/// How much a peer may send before it is refused.
+class Limits(
+  max_request_line: Int,
+  max_header_bytes: Int,
+  max_headers: Int,
+  max_chunk_extension: Int
+)
+
+/// Something that happened in the bytes.
+class Event {}
+
+/// A request's line and headers. `content_length` is known for fixed-size
+/// bodies; `chunked` for `Transfer-Encoding: chunked`.
+class RequestHead(
+  method: String,
+  target: String,
+  version: Version,
+  headers: List(#(String, String)),
+  content_length: Option(Int),
+  chunked: Bool,
+  keep_alive: Bool,
+  expects_continue: Bool
+) is Event
+
+/// A response's status line and headers, for clients.
+class ResponseHead(
+  version: Version,
+  status: Int,
+  reason: String,
+  headers: List(#(String, String))
+) is Event
+
+/// Part of a body, as it arrived.
+class BodyChunk(data: BitArray) is Event
+
+/// Trailer fields after a chunked body.
+class Trailers(fields: List(#(String, String))) is Event
+
+/// The end of one message. Another may follow on the same connection.
+class MessageEnd is Event {}
+
+/// Why the bytes were refused, and the status to answer with: 400, 413,
+/// 414, 431, 501 or 505.
+class Http1Error(status: Int, message: String)
+
+/// Whether a parser reads requests (servers) or responses (clients).
+enum Side {
+  Requests,
+  Responses
+}
+
+/// The parser's progress through a message.
+class State {}
+
+// Keep the scan cursor so fragmented headers do not restart their scan at
+// the first byte. line_end is -1 until the request line has arrived.
+class Head(seen: BitArray, cursor: Int, line_end: Int) is State
+
+class Body(remaining: Int) is State
+
+class Chunks(phase: String, remaining: Int) is State
+
+class UntilClose is State {}
+
+/// Parsing paused at a protocol upgrade. `Parser.buffer` belongs to the new
+/// protocol, even when its first frame arrived in the same TCP delivery.
+class Upgraded is State {}
+
+/// A parser and what it has not yet consumed. A response parser also keeps
+/// the methods of the requests it is answering, oldest first: whether a
+/// response has a body depends on its request (RFC 9112 section 6.3).
+class Parser(
+  side: Side,
+  limits: Limits,
+  state: State,
+  buffer: BitArray,
+  methods: List(String)
+)
+
+/// Limits like those of common servers: an 8 KiB request line, 64 KiB of
+/// headers, at most 100 of them.
+default_limits() -> Limits {
+  Limits(8192, 65536, 100, 1024)
+}
+
+/// A parser for requests, as a server reads them.
+requests(limits: Limits) -> Parser {
+  Parser(Side.Requests, limits, Head(<<>>, 0, -1), <<>>, [])
+}
+
+/// A parser for responses, as a client reads them.
+responses(limits: Limits) -> Parser {
+  Parser(Side.Responses, limits, Head(<<>>, 0, -1), <<>>, [])
+}
+
+/// Tell a response parser the method of a request sent on its connection,
+/// in order. Without one, a response is read as the answer to a GET.
+expect(parser: Parser, method: String) -> Parser {
+  Parser(
+    parser.side,
+    parser.limits,
+    parser.state,
+    parser.buffer,
+    list.append(parser.methods, method)
+  )
+}
+
+/// Feed bytes, and get every event they complete, with the parser to use
+/// for the next bytes.
+feed(parser: Parser, bytes: BitArray) -> Result(
+  #(List(Event), Parser),
+  Http1Error
+) {
+  let _ = match bit_array.bit_size(bytes) % 8 == 0 {
+    True -> Ok(Nil)
+    False -> Error(Http1Error(400, "HTTP input must contain whole bytes"))
+  }?
+  _drain(
+    Parser(
+      parser.side,
+      parser.limits,
+      parser.state,
+      _join(parser.buffer, bytes)
+      ,
+      parser.methods
+    ),
+    []
+  )
+}
+
+// Most feeds start between messages with nothing buffered. Appending to an
+// empty binary would still copy the whole received body slice.
+_join(first: BitArray, second: BitArray) -> BitArray {
+  match first {
+    <<>> -> second
+    _ -> match second {
+      <<>> -> first
+      _ -> <<first:bytes, second:bytes>>
+    }
+  }
+}
+
+/// The end of the input: a body delimited by the connection closing ends
+/// here; anything else unfinished is an error.
+finish(parser: Parser) -> Result(List(Event), Http1Error) {
+  match parser.state {
+    Head(seen, _, _) if bit_array.is_empty(seen) && bit_array.is_empty(
+      parser.buffer
+    ) -> Ok([])
+    UntilClose -> Ok([MessageEnd()])
+    Upgraded -> Ok([])
+    _ -> Error(
+      Http1Error(400, "connection ended in an incomplete HTTP message")
+    )
+  }
+}
+
+/// A response's status line and headers.
+response_head(
+  version: Version,
+  status: Int,
+  headers: List(#(String, String))
+) -> BitArray {
+  let assert Ok(bytes) = checked_response_head(version, status, headers)
+  bytes
+}
+
+/// One chunk of a chunked body. An empty chunk would end the body, so it
+/// writes nothing.
+chunk(data: BitArray) -> BitArray {
+  match bit_array.is_empty(data) {
+    True -> <<>>
+    False -> {
+      let assert True = bit_array.bit_size(data) % 8 == 0
+      <<chunk_head(bit_array.byte_size(data)):bits, data:bytes, "\r\n":utf8>>
+    }
+  }
+}
+
+/// The size line that opens a chunk of `size` bytes: the size in hex, then
+/// CRLF. With the chunk's bytes and a closing CRLF it frames the chunk, as
+/// separate parts, so the bytes need not be copied into one binary.
+chunk_head(size: Int) -> BitArray {
+  let assert True = size > 0
+  <<_hex(size, <<>>):bits, "\r\n":utf8>>
+}
+
+_hex(value: Int, acc: BitArray) -> BitArray {
+  let digit = value % 16
+  let char = match digit < 10 {
+    True -> 48 + digit
+    False -> 87 + digit
+  }
+  match value < 16 {
+    True -> <<char, acc:bits>>
+    False -> _hex(_div16(value), <<char, acc:bits>>)
+  }
+}
+
+_div16(value: Int) -> Int {
+  let assert Ok(quotient) = int.divide(value, 16)
+  quotient
+}
+
+/// The last chunk, with any trailer fields.
+last_chunk(trailers: List(#(String, String))) -> BitArray {
+  let assert Ok(fields) = _write_fields(trailers, True)
+  <<"0\r\n":utf8, fields:bytes, "\r\n":utf8>>
+}
+
+// The accumulator is reversed once, regardless of how many pipelined requests
+// arrived together. Bodies stay byte slices; they never pass through UTF-8.
+_drain(parser: Parser, events: List(Event)) -> Result(
+  #(List(Event), Parser),
+  Http1Error
+) {
+  match parser.state {
+    Upgraded -> Ok(#(list.reverse(events), parser))
+    // RFC 9112 section 2.2: a server SHOULD ignore at least one empty line
+    // received before the request-line. Ignore every one, before any byte of
+    // the head; a lone CR waits for its LF.
+    Head(<<>>, 0, -1) if _leading_break(parser.buffer) -> match parser.buffer {
+      <<13, 10, rest:bytes>> -> _drain(
+        Parser(parser.side, parser.limits, parser.state, rest, parser.methods),
+        events
+      )
+      _ -> Ok(#(list.reverse(events), parser))
+    }
+    Head(seen, cursor, line_end) -> {
+      let data = _join(seen, parser.buffer)
+      let #(end, cursor, line_end) = _scan(data, cursor, line_end)?
+      let _ = match line_end >= 0 {
+        True -> _require(
+          line_end <= parser.limits.max_request_line,
+          414,
+          "request line exceeds its limit"
+        )
+        False -> _require(
+          bit_array.byte_size(data) <= parser.limits.max_request_line + 1,
+          414,
+          "request line exceeds its limit"
+        )
+      }?
+      match end {
+        None -> {
+          let _ = _require(
+            bit_array.byte_size(data) <= parser.limits.max_header_bytes,
+            431,
+            "header section exceeds its limit"
+          )?
+          Ok(
+            #(
+              list.reverse(events),
+              Parser(
+                parser.side,
+                parser.limits,
+                Head(data, cursor, line_end),
+                <<>>
+                ,
+                parser.methods
+              )
+            )
+          )
+        }
+        Some(end) -> {
+          let _ = _require(
+            end <= parser.limits.max_header_bytes,
+            431,
+            "header section exceeds its limit"
+          )?
+          let #(head, state, methods) = match parser.side {
+            Side.Requests -> {
+              let #(head, state) = _request(
+                _part(data, 0, end - 4),
+                parser.limits
+              )?
+              Ok(#(head, state, parser.methods))
+            }
+            Side.Responses -> _response(
+              _part(data, 0, end - 4),
+              parser.limits,
+              parser.methods
+            )
+          }?
+          let next = Parser(
+            parser.side,
+            parser.limits,
+            state,
+            _drop(data, end),
+            methods
+          )
+          match state {
+            Upgraded -> Ok(
+              #(list.reverse([MessageEnd(), head, ..events]), next)
+            )
+            Body(0) -> _drain(
+              Parser(
+                next.side,
+                next.limits,
+                Head(<<>>, 0, -1),
+                next.buffer,
+                next.methods
+              ),
+              [MessageEnd(), head, ..events]
+            )
+            _ -> _drain(next, [head, ..events])
+          }
+        }
+      }
+    }
+    Body(left) -> {
+      let count = _min(left, bit_array.byte_size(parser.buffer))
+      match count {
+        0 -> Ok(#(list.reverse(events), parser))
+        _ -> {
+          let found = BodyChunk(_part(parser.buffer, 0, count))
+          let rest = _drop(parser.buffer, count)
+          match left == count {
+            True -> _drain(
+              Parser(
+                parser.side,
+                parser.limits,
+                Head(<<>>, 0, -1),
+                rest,
+                parser.methods
+              ),
+              [MessageEnd(), found, ..events]
+            )
+            False -> Ok(
+              #(
+                list.reverse([found, ..events]),
+                Parser(
+                  parser.side,
+                  parser.limits,
+                  Body(left - count),
+                  rest,
+                  parser.methods
+                )
+              )
+            )
+          }
+        }
+      }
+    }
+    Chunks(phase, left) -> _chunks(parser, phase, left, events)
+    // A response without a length: everything until the connection closes.
+    UntilClose -> match parser.buffer {
+      <<>> -> Ok(#(list.reverse(events), parser))
+      bytes -> Ok(
+        #(
+          list.reverse([BodyChunk(bytes), ..events]),
+          Parser(parser.side, parser.limits, UntilClose(), <<>>, parser.methods)
+        )
+      )
+    }
+  }
+}
+
+// Scan only the unexamined suffix. Keep the original binary and move an
+// offset: materialising a new binary tail for each byte/word dominated the
+// allocation profile even after native-case compiler lowering was fixed.
+_scan(data: BitArray, cursor: Int, line_end: Int) -> Result(
+  #(Option(Int), Int, Int),
+  Http1Error
+) {
+  _scan_at(data, cursor, line_end)
+}
+
+// Ewe's bounded scanner skips ordinary seven-octet words. This native Pooka
+// version uses a dynamic-size discarded prefix and scalar byte checks. Only
+// words with neither CR nor LF can be skipped; strict framing still sees every
+// possible line ending and retains a final CR/CRLF across fragmented input.
+// Reference: https://github.com/vshakitskiy/ewe/blob/f48ffe7efbdf3a71da01b7fcad665691bdcb801a/src/ewe/internal/ewe_ffi.erl
+_scan_at(data: BitArray, at: Int, line_end: Int) -> Result(
+  #(Option(Int), Int, Int),
+  Http1Error
+) {
+  match data {
+    <<_:bytes-size(at), a, b, c, d, e, f, g, _:bytes>> -> {
+      // An ordinary octet is HTAB or at least SP, other than DEL: never a
+      // line ending, never a control. The same pass that finds the end of
+      // the head therefore validates every field value's octets.
+      let ordinary = (a > 31 && a != 127 || a == 9) && (
+        b > 31 && b != 127 || b == 9
+      ) && (c > 31 && c != 127 || c == 9) && (d > 31 && d != 127 || d == 9) && (
+        e > 31 && e != 127 || e == 9
+      ) && (f > 31 && f != 127 || f == 9) && (g > 31 && g != 127 || g == 9)
+      match ordinary {
+        True -> _scan_at(data, at + 7, line_end)
+        False -> _scan_break_at(data, at, line_end)
+      }
+    }
+    _ -> _scan_break_at(data, at, line_end)
+  }
+}
+
+_scan_break_at(data: BitArray, at: Int, line_end: Int) -> Result(
+  #(Option(Int), Int, Int),
+  Http1Error
+) {
+  match data {
+    <<_:bytes-size(at), 13, 10, 13, 10, _:bytes>> -> Ok(
+      #(Some(at + 4), at + 4, _first(line_end, at))
+    )
+    <<_:bytes-size(at), 13, 10>> -> Ok(#(None, at, _first(line_end, at)))
+    <<_:bytes-size(at), 13, 10, 13>> -> Ok(#(None, at, _first(line_end, at)))
+    <<_:bytes-size(at), 13, 10, _:bytes>> -> _scan_at(
+      data,
+      at + 2,
+      _first(line_end, at)
+    )
+    <<_:bytes-size(at), 13>> -> Ok(#(None, at, line_end))
+    <<_:bytes-size(at), 13, _:bytes>> -> Error(
+      Http1Error(400, "bare CR in HTTP metadata")
+    )
+    <<_:bytes-size(at), 10, _:bytes>> -> Error(
+      Http1Error(400, "bare LF in HTTP metadata")
+    )
+    <<_:bytes-size(at), c, _:bytes>> if c == 127 || (c < 32 && c != 9) -> Error(
+      Http1Error(400, "control octet in HTTP metadata")
+    )
+    <<_:bytes-size(at), _, _:bytes>> -> _scan_at(data, at + 1, line_end)
+    <<_:bytes-size(at)>> -> Ok(#(None, at, line_end))
+    _ -> Error(Http1Error(400, "HTTP metadata must contain whole bytes"))
+  }
+}
+
+_first(previous: Int, found: Int) -> Int {
+  match previous < 0 {
+    True -> found
+    False -> previous
+  }
+}
+
+// A response's status line and fields, and how its body is framed (RFC 9112
+// sections 4 and 6.3). Interim 1xx responses leave their request's method in
+// place: the final response still answers it.
+_response(data: BitArray, limits: Limits, methods: List(String)) -> Result(
+  #(Event, State, List(String)),
+  Http1Error
+) {
+  let text = _text(data)
+  let assert [line, ..lines] = string.split(text, "\r\n")
+  let #(version, status, reason) = match string.split(line, " ") {
+    [version, code, ..reason] -> {
+      let version = match version {
+        "HTTP/1.1" -> Ok(Version.Http11)
+        "HTTP/1.0" -> Ok(Version.Http10)
+        _ -> Error(Http1Error(505, "unsupported HTTP version"))
+      }?
+      let status = match string.byte_size(code) == 3 {
+        True -> _decimal(<<code:utf8>>, -1)
+        False -> -1
+      }
+      let _ = _require(
+        status >= 100 && status <= 999,
+        400,
+        "invalid status code"
+      )?
+      let reason = string.join(reason, " ")
+      let _ = _require(_field_value(reason), 400, "invalid reason phrase")?
+      Ok(#(version, status, reason))
+    }
+    _ -> Error(Http1Error(400, "invalid status line"))
+  }?
+  let #(headers, metadata) = _request_fields(lines, limits)?
+  let #(method, rest) = match methods {
+    [first, ..others] -> #(first, others)
+    [] -> #("GET", [])
+  }
+  let interim = status < 200 && status != 101
+  let remaining = match interim {
+    True -> methods
+    False -> rest
+  }
+  let state = match method == "HEAD" || interim || status == 204 || status == 304 {
+    True -> Ok(Body(0))
+    False -> match status == 101 || (
+      method == "CONNECT" && status >= 200 && status < 300
+    ) {
+      True -> Ok(Upgraded())
+      // A length beside any transfer coding is the sign of a split response;
+      // refuse it rather than choose (RFC 9112 section 6.3).
+      False -> match !list.is_empty(metadata.transfers) && !list.is_empty(
+        metadata.lengths
+      ) {
+        True -> Error(
+          Http1Error(
+            400,
+            "Content-Length and Transfer-Encoding cannot be combined"
+          )
+        )
+        False -> _response_framing(metadata)
+      }
+    }
+  }?
+  Ok(#(ResponseHead(version, status, reason, headers), state, remaining))
+}
+
+_response_framing(metadata: _Metadata) -> Result(State, Http1Error) {
+  match _tokens(metadata.transfers) {
+    [] -> match _length(metadata.lengths)? {
+      Some(n) -> Ok(Body(n))
+      None -> Ok(UntilClose())
+    }
+    codings -> match list.last(codings) == Some("chunked") {
+      True -> Ok(Chunks("size", 0))
+      False -> Ok(UntilClose())
+    }
+  }
+}
+
+_request(data: BitArray, limits: Limits) -> Result(
+  #(RequestHead, State),
+  Http1Error
+) {
+  let text = _text(data)
+  let assert [line, ..lines] = string.split(text, "\r\n")
+  let #(method, target, version) = match string.split(line, " ") {
+    [method, target, version] -> {
+      let _ = _require(
+        _token(method) && !string.is_empty(target) && _target_octets(
+          <<target:utf8>>
+        ),
+        400,
+        "invalid request line"
+      )?
+      let version = match version {
+        "HTTP/1.1" -> Ok(Version.Http11)
+        "HTTP/1.0" -> Ok(Version.Http10)
+        _ -> Error(Http1Error(505, "unsupported HTTP version"))
+      }?
+      let _ = _require(
+        string.starts_with(target, "/") || string.starts_with(target, "http://") || string.starts_with(
+          target,
+          "https://"
+        ) || (target == "*" && method == "OPTIONS") || (
+          method == "CONNECT" && string.contains(target, ":")
+        ),
+        400,
+        "invalid request target form"
+      )?
+      Ok(#(method, target, version))
+    }
+    _ -> Error(Http1Error(400, "request line requires single spaces"))
+  }?
+  let #(headers, metadata) = _request_fields(lines, limits)?
+  let hosts = metadata.hosts
+  let _ = _require(
+    (version != Version.Http11 || list.length(hosts) == 1) && list.length(hosts) <= 1,
+    400,
+    "HTTP/1.1 requires exactly one Host field"
+  )?
+  let _ = _require(list.all(hosts, _host), 400, "invalid Host field")?
+  let lengths = metadata.lengths
+  let transfers = metadata.transfers
+  let _ = _require(
+    list.is_empty(lengths) || list.is_empty(transfers),
+    400,
+    "Content-Length and Transfer-Encoding cannot be combined"
+  )?
+  let length = _length(lengths)?
+  let chunked = _transfer(transfers, version)?
+  let connection = _tokens(metadata.connections)
+  let keep = !list.contains(connection, "close") && (
+    version == Version.Http11 || list.contains(connection, "keep-alive")
+  )
+  let expect = list.contains(
+    _tokens(metadata.expects),
+    "100-continue"
+  )
+  let state: State = match chunked {
+    True -> Chunks("size", 0)
+    False -> match length {
+      Some(n) -> Body(n)
+      None -> match list.any(headers, fn(field) { field.0 == "upgrade" }) {
+        True -> Upgraded()
+        False -> Body(0)
+      }
+    }
+  }
+  let state: State = match state {
+    Body(0) if list.any(headers, fn(field) { field.0 == "upgrade" }) -> Upgraded()
+    _ -> state
+  }
+  Ok(
+    #(
+      RequestHead(
+        method,
+        target,
+        version,
+        headers,
+        length,
+        chunked,
+        keep,
+        expect
+      ),
+      state
+    )
+  )
+}
+
+// Ewe classifies framing while reading fields. Keep the same single-pass
+// shape here, but retain Pooka's strict tchar alphabet and equal duplicate
+// Content-Length policy. Ordinary fields never need five later list scans.
+// Both the public fields and each repeated special field retain wire order.
+class _Metadata(
+  hosts: List(String),
+  lengths: List(String),
+  transfers: List(String),
+  connections: List(String),
+  expects: List(String)
+)
+
+_request_fields(lines: List(String), limits: Limits) -> Result(
+  #(List(#(String, String)), _Metadata),
+  Http1Error
+) {
+  let _ = _require(
+    list.length(lines) <= limits.max_headers,
+    431,
+    "too many header fields"
+  )?
+  _request_fields_loop(lines, [], [], [], [], [], [])
+}
+
+_request_fields_loop(
+  lines: List(String),
+  fields: List(#(String, String)),
+  hosts: List(String),
+  lengths: List(String),
+  transfers: List(String),
+  connections: List(String),
+  expects: List(String)
+) -> Result(#(List(#(String, String)), _Metadata), Http1Error) {
+  match lines {
+    [] -> Ok(
+      #(
+        list.reverse(fields),
+        _Metadata(
+          list.reverse(hosts),
+          list.reverse(lengths),
+          list.reverse(transfers),
+          list.reverse(connections),
+          list.reverse(expects)
+        )
+      )
+    )
+    [line, ..rest] -> match _field(line, False) {
+      Error(problem) -> Error(problem)
+      Ok(field) -> match field {
+        #("host", value) -> _request_fields_loop(
+          rest,
+          [field, ..fields],
+          [value, ..hosts],
+          lengths,
+          transfers,
+          connections,
+          expects
+        )
+        #("content-length", value) -> _request_fields_loop(
+          rest,
+          [field, ..fields],
+          hosts,
+          [value, ..lengths],
+          transfers,
+          connections,
+          expects
+        )
+        #("transfer-encoding", value) -> _request_fields_loop(
+          rest,
+          [field, ..fields],
+          hosts,
+          lengths,
+          [value, ..transfers],
+          connections,
+          expects
+        )
+        #("connection", value) -> _request_fields_loop(
+          rest,
+          [field, ..fields],
+          hosts,
+          lengths,
+          transfers,
+          [value, ..connections],
+          expects
+        )
+        #("expect", value) -> _request_fields_loop(
+          rest,
+          [field, ..fields],
+          hosts,
+          lengths,
+          transfers,
+          connections,
+          [value, ..expects]
+        )
+        _ -> _request_fields_loop(
+          rest,
+          [field, ..fields],
+          hosts,
+          lengths,
+          transfers,
+          connections,
+          expects
+        )
+      }
+    }
+  }
+}
+
+_fields(lines: List(String), limits: Limits, trailers: Bool) -> Result(
+  List(#(String, String)),
+  Http1Error
+) {
+  let _ = _require(
+    list.length(lines) <= limits.max_headers,
+    431,
+    "too many header fields"
+  )?
+  list.try_map(lines, fn(line) { _field(line, trailers) })
+}
+
+// The head was decoded once, so every line is already a String. Splitting at
+// the colon is one binary split; a value holding further colons is rejoined.
+// Names and values are then checked as bytes, never as code-point lists.
+_field(line: String, trailers: Bool) -> Result(#(String, String), Http1Error) {
+  // The common shape: a token, one colon and space, and a value with no
+  // whitespace at either edge. A valid token cannot contain a colon, so the
+  // first ": " found is the one after the name. The scanner has already
+  // refused control octets, so the value needs no further check.
+  // One pass over the name finds the colon and the name's case.
+  let bytes = <<line:utf8>>
+  match _name_scan(bytes, 0, 1) {
+    #(at, case) if at > 0 -> match bytes {
+      <<name:bytes-size(at), 58, 32, value:bytes>> -> match _bare(value) {
+        True -> _field_named(
+          _fold(_Text.piece(name), case),
+          _Text.piece(value),
+          trailers
+        )
+        False -> _field_general(line, trailers)
+      }
+      _ -> _field_general(line, trailers)
+    }
+    _ -> _field_general(line, trailers)
+  }
+}
+
+// The line is a valid string and the cut is at an ASCII colon, so both
+// pieces are valid strings as they are.
+external _Text from erlang "whiplash_text" {
+  piece(bytes: BitArray) -> String
+}
+
+// The offset of the colon after a field name and the name's case (1 all
+// lowercase, 2 with uppercase), or -1 when an octet that is not a token
+// character comes first.
+_name_scan(bytes: BitArray, at: Int, found: Int) -> #(Int, Int) {
+  match bytes {
+    <<58, _:bytes>> -> #(at, found)
+    <<c, rest:bytes>> -> match c >= 97 && c <= 122 {
+      True -> _name_scan(rest, at + 1, found)
+      False -> match c >= 65 && c <= 90 {
+        True -> _name_scan(rest, at + 1, 2)
+        False -> match _token_octet(c) {
+          True -> _name_scan(rest, at + 1, found)
+          False -> #(-1, 0)
+        }
+      }
+    }
+    _ -> #(-1, 0)
+  }
+}
+
+_field_named(name: String, value: String, trailers: Bool) -> Result(
+  #(String, String),
+  Http1Error
+) {
+  match trailers && _forbidden_trailer(name) {
+    True -> Error(Http1Error(400, "field is forbidden in trailers"))
+    False -> Ok(#(name, value))
+  }
+}
+
+// No SP or HTAB at either edge, so no trimming copy is needed.
+_bare(bytes: BitArray) -> Bool {
+  match bytes {
+    <<>> -> True
+    <<32, _:bytes>> -> False
+    <<9, _:bytes>> -> False
+    _ -> {
+      let last = bit_array.byte_size(bytes) - 1
+      match bytes {
+        <<_:bytes-size(last), 32>> -> False
+        <<_:bytes-size(last), 9>> -> False
+        _ -> True
+      }
+    }
+  }
+}
+
+// Field names compare case-insensitively and are stored lowercase. Popular
+// capitalised names are literals; anything else is folded.
+_fold(name: String, case: Int) -> String {
+  match case {
+    2 -> match name {
+      "Host" -> "host"
+      "User-Agent" -> "user-agent"
+      "Accept" -> "accept"
+      "Accept-Encoding" -> "accept-encoding"
+      "Accept-Language" -> "accept-language"
+      "Connection" -> "connection"
+      "Content-Length" -> "content-length"
+      "Content-Type" -> "content-type"
+      "Cookie" -> "cookie"
+      "Cache-Control" -> "cache-control"
+      "Origin" -> "origin"
+      "Referer" -> "referer"
+      "Upgrade" -> "upgrade"
+      "Authorization" -> "authorization"
+      "Transfer-Encoding" -> "transfer-encoding"
+      "Expect" -> "expect"
+      "If-None-Match" -> "if-none-match"
+      "If-Modified-Since" -> "if-modified-since"
+      "X-Forwarded-For" -> "x-forwarded-for"
+      "X-Request-Id" -> "x-request-id"
+      "Sec-WebSocket-Key" -> "sec-websocket-key"
+      "Sec-WebSocket-Version" -> "sec-websocket-version"
+      _ -> string.lowercase(name)
+    }
+    _ -> name
+  }
+}
+
+_field_general(line: String, trailers: Bool) -> Result(
+  #(String, String),
+  Http1Error
+) {
+  let #(name, value) = match string.split(line, ":") {
+    [name, value] -> Ok(#(name, value))
+    [name, first, ..more] -> Ok(#(name, string.join([first, ..more], ":")))
+    _ -> Error(Http1Error(400, "header field requires a colon"))
+  }?
+  let case = _name_case(<<name:utf8>>, 1)
+  let bytes = <<value:utf8>>
+  let _ = _require(
+    case > 0 && !string.is_empty(name) && _value_octets(bytes),
+    400,
+    "invalid header field or obsolete folding"
+  )?
+  _field_named(_fold(name, case), _trim(value, bytes), trailers)
+}
+
+// RFC 9110 section 5.6.2: punctuation here is deliberately narrower than any
+// printable character. In particular, whitespace before a colon is not a name.
+_token(value: String) -> Bool {
+  !string.is_empty(value) && _name_case(<<value:utf8>>, 1) > 0
+}
+
+// 0 for a byte outside tchar, 1 for an all-lowercase token, 2 when an ASCII
+// capital needs folding. Most clients send lowercase names: no copy then.
+_name_case(bytes: BitArray, found: Int) -> Int {
+  match bytes {
+    <<c, rest:bytes>> -> match c >= 97 && c <= 122 {
+      True -> _name_case(rest, found)
+      False -> match c >= 65 && c <= 90 {
+        True -> _name_case(rest, 2)
+        False -> match _token_octet(c) {
+          True -> _name_case(rest, found)
+          False -> 0
+        }
+      }
+    }
+    <<>> -> found
+    _ -> 0
+  }
+}
+
+_field_value(value: String) -> Bool {
+  _value_octets(<<value:utf8>>)
+}
+
+// field-content: HTAB, SP, VCHAR and obs-text. Any octet of a UTF-8 sequence
+// is at least 0x80, so checking bytes agrees with checking code points.
+_value_octets(bytes: BitArray) -> Bool {
+  match bytes {
+    <<c, rest:bytes>> -> match c == 127 || (c < 32 && c != 9) {
+      True -> False
+      False -> _value_octets(rest)
+    }
+    <<>> -> True
+    _ -> False
+  }
+}
+
+// request-target octets: visible ASCII without the fragment delimiter.
+_target_octets(bytes: BitArray) -> Bool {
+  match bytes {
+    <<c, rest:bytes>> -> match c > 32 && c < 127 && c != 35 {
+      True -> _target_octets(rest)
+      False -> False
+    }
+    <<>> -> True
+    _ -> False
+  }
+}
+
+// HTTP OWS is just SP/HTAB. Trim those byte boundaries directly instead of
+// rebuilding Unicode codepoint lists for string.drop_start/drop_end. Removing
+// ASCII whitespace cannot split a UTF-8 code point or alter an obs-text value.
+_ows(value: String) -> String {
+  _trim(value, <<value:utf8>>)
+}
+
+_trim(value: String, bytes: BitArray) -> String {
+  let size = bit_array.byte_size(bytes)
+  let first = _ows_first(bytes, 0)
+  let last = _ows_last(bytes, size, first)
+  match first == 0 && last == size {
+    True -> value
+    False -> {
+      let assert Ok(text) = bit_array.to_string(
+        _part(bytes, first, last - first)
+      )
+      text
+    }
+  }
+}
+
+_ows_first(bytes: BitArray, at: Int) -> Int {
+  match bytes {
+    <<32, rest:bytes>> -> _ows_first(rest, at + 1)
+    <<9, rest:bytes>> -> _ows_first(rest, at + 1)
+    _ -> at
+  }
+}
+
+_ows_last(bytes: BitArray, end: Int, first: Int) -> Int {
+  match end <= first {
+    True -> end
+    False -> {
+      let before = end - 1
+      match bytes {
+        <<_:bytes-size(before), 32, _:bytes>> -> _ows_last(bytes, before, first)
+        <<_:bytes-size(before), 9, _:bytes>> -> _ows_last(bytes, before, first)
+        _ -> end
+      }
+    }
+  }
+}
+
+// RFC 9110 section 7.2: uri-host [ ":" port ]. A reg-name of unreserved,
+// pct-encoded and sub-delims octets (without the comma, which only a list
+// could mean), or a bracketed IP literal; then an optional 0..65535 port.
+// Userinfo, paths, queries and fragments cannot appear: their delimiters are
+// not host octets.
+_host(value: String) -> Bool {
+  match <<value:utf8>> {
+    <<"[":utf8, rest:bytes>> -> _ip_literal(rest, 0)
+    bytes -> _reg_name(bytes, 0)
+  }
+}
+
+_reg_name(bytes: BitArray, count: Int) -> Bool {
+  match bytes {
+    <<"%":utf8, a, b, rest:bytes>> -> match _hex_digit(a) && _hex_digit(b) {
+      True -> _reg_name(rest, count + 1)
+      False -> False
+    }
+    <<":":utf8, rest:bytes>> -> count > 0 && _port(rest, 0, 0)
+    <<c, rest:bytes>> -> match _host_octet(c) {
+      True -> _reg_name(rest, count + 1)
+      False -> False
+    }
+    <<>> -> count > 0
+    _ -> False
+  }
+}
+
+_host_octet(c: Int) -> Bool {
+  match (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) {
+    True -> True
+    False -> match c {
+      45 -> True
+      46 -> True
+      95 -> True
+      126 -> True
+      33 -> True
+      36 -> True
+      38 -> True
+      39 -> True
+      40 -> True
+      41 -> True
+      42 -> True
+      43 -> True
+      59 -> True
+      61 -> True
+      _ -> False
+    }
+  }
+}
+
+// IPv6 and IPvFuture literals: hex digits, colons, dots, and the version
+// marker's letters; at least one colon or the "v" form; then "]".
+_ip_literal(bytes: BitArray, colons: Int) -> Bool {
+  match bytes {
+    <<"]":utf8>> -> colons > 0
+    <<"]:":utf8, rest:bytes>> -> colons > 0 && _port(rest, 0, 0)
+    <<":":utf8, rest:bytes>> -> _ip_literal(rest, colons + 1)
+    <<c, rest:bytes>> -> match _hex_digit(c) || c == 46 || c == 118 || c == 86 {
+      True -> _ip_literal(rest, colons)
+      False -> False
+    }
+    _ -> False
+  }
+}
+
+_port(bytes: BitArray, digits: Int, value: Int) -> Bool {
+  match bytes {
+    <<c, rest:bytes>> if c >= 48 && c <= 57 -> _port(
+      rest,
+      digits + 1,
+      value * 10 + c - 48
+    )
+    <<>> -> digits > 0 && value <= 65535
+    _ -> False
+  }
+}
+
+_values(fields: List(#(String, String)), name: String) -> List(String) {
+  list.filter_map(fields, fn(field) {
+    match field.0 == name {
+      True -> Some(field.1)
+      False -> None
+    }
+  })
+}
+
+_tokens(values: List(String)) -> List(String) {
+  list.flat_map(values, fn(value) {
+    list.map(string.split(value, ","), fn(part) {
+      string.lowercase(_ows(part))
+    })
+  })
+}
+
+_length(values: List(String)) -> Result(Option(Int), Http1Error) {
+  let length = match values {
+    [] -> Ok(None)
+    [value] -> match _decimal(<<value:utf8>>, -1) {
+      n if n >= 0 -> Ok(Some(n))
+      _ -> _length_list(values)
+    }
+    _ -> _length_list(values)
+  }?
+  // A length no 64-bit signed integer can hold is not a body anyone will
+  // send; refuse it rather than wait for it.
+  match length {
+    Some(n) if n > 9223372036854775807 -> Error(
+      Http1Error(400, "Content-Length too large")
+    )
+    _ -> Ok(length)
+  }
+}
+
+// A whole value of decimal digits, or -1. Lists and anything unusual take
+// the general path below, which reports the precise error.
+_decimal(bytes: BitArray, value: Int) -> Int {
+  match bytes {
+    <<c, rest:bytes>> if c >= 48 && c <= 57 -> _decimal(
+      rest,
+      match value < 0 {
+        True -> c - 48
+        False -> value * 10 + c - 48
+      }
+    )
+    <<>> -> value
+    _ -> -1
+  }
+}
+
+_length_list(values: List(String)) -> Result(Option(Int), Http1Error) {
+  let numbers = list.try_map(
+    list.flat_map(values, fn(value) {
+      string.split(value, ",")
+    }),
+    fn(raw) {
+      let raw = _ows(raw)
+      let _ = _require(
+        !string.is_empty(raw) && list.all(string.to_list(raw), fn(c) {
+          c >= 48 && c <= 57
+        }),
+        400,
+        "invalid Content-Length"
+      )?
+      match int.parse(raw) {
+        Ok(n) -> Ok(n)
+        Error(_) -> Error(Http1Error(400, "invalid Content-Length"))
+      }
+    }
+  )?
+  match numbers {
+    [] -> Ok(None)
+    [first, ..rest] -> {
+      let _ = _require(
+        list.all(rest, fn(n) { n == first }),
+        400,
+        "conflicting Content-Length values"
+      )?
+      Ok(Some(first))
+    }
+  }
+}
+
+_transfer(values: List(String), version: Version) -> Result(Bool, Http1Error) {
+  match _tokens(values) {
+    [] -> Ok(False)
+    ["chunked"] -> {
+      let _ = _require(
+        version == Version.Http11,
+        400,
+        "HTTP/1.0 cannot use Transfer-Encoding"
+      )?
+      Ok(True)
+    }
+    codings -> {
+      let _ = _require(
+        list.last(codings) == Some("chunked"),
+        400,
+        "request transfer coding must end in chunked"
+      )?
+      let _ = _require(
+        list.length(list.filter(codings, fn(c) {
+          c == "chunked"
+        })) == 1,
+        400,
+        "chunked cannot be repeated"
+      )?
+      Error(Http1Error(501, "unsupported transfer coding before chunked"))
+    }
+  }
+}
+
+_chunks(parser: Parser, phase: String, left: Int, events: List(Event)) -> Result(
+  #(List(Event), Parser),
+  Http1Error
+) {
+  let data = parser.buffer
+  match phase {
+    "size" -> {
+      let found = _line(data, 0)?
+      match found {
+        None -> {
+          let _ = _require(
+            bit_array.byte_size(data) <= parser.limits.max_chunk_extension + 18,
+            400,
+            "chunk size line exceeds its limit"
+          )?
+          Ok(#(list.reverse(events), parser))
+        }
+        Some(end) -> {
+          let text = _text(_part(data, 0, end))
+          let #(digits, extension) = match string.split_once(text, ";") {
+            Some(parts) -> parts
+            None -> #(text, "")
+          }
+          let _ = _require(
+            string.byte_size(extension) <= parser.limits.max_chunk_extension && _field_value(
+              extension
+            ),
+            400,
+            "invalid or oversized chunk extension"
+          )?
+          let _ = _require(
+            !string.is_empty(digits) && string.byte_size(digits) <= 16 && list.all(
+              string.to_list(digits),
+              _hex_digit
+            ),
+            400,
+            "invalid chunk size"
+          )?
+          let _ = match string.contains(text, ";") {
+            True -> _extension(string.to_list(";" + extension))
+            False -> Ok(Nil)
+          }?
+          let size = match int.parse_base(digits, 16) {
+            Ok(n) -> Ok(n)
+            Error(_) -> Error(Http1Error(400, "invalid chunk size"))
+          }?
+          let state: State = match size {
+            0 -> Chunks("trailers", 0)
+            _ -> Chunks("data", size)
+          }
+          _drain(
+            Parser(
+              parser.side,
+              parser.limits,
+              state,
+              _drop(data, end + 2),
+              parser.methods
+            ),
+            events
+          )
+        }
+      }
+    }
+    "data" -> {
+      let count = _min(left, bit_array.byte_size(data))
+      match count {
+        0 -> Ok(#(list.reverse(events), parser))
+        _ -> {
+          let state: State = match count == left {
+            True -> Chunks("crlf", 0)
+            False -> Chunks("data", left - count)
+          }
+          _drain(
+            Parser(
+              parser.side,
+              parser.limits,
+              state,
+              _drop(data, count),
+              parser.methods
+            ),
+            [BodyChunk(_part(data, 0, count)), ..events]
+          )
+        }
+      }
+    }
+    "crlf" -> match data {
+      <<13, 10, rest:bytes>> -> _drain(
+        Parser(
+          parser.side,
+          parser.limits,
+          Chunks("size", 0),
+          rest,
+          parser.methods
+        ),
+        events
+      )
+      <<>> -> Ok(#(list.reverse(events), parser))
+      <<13>> -> Ok(#(list.reverse(events), parser))
+      _ -> Error(Http1Error(400, "chunk data must end with CRLF"))
+    }
+    "trailers" -> match data {
+      <<13, 10, rest:bytes>> -> _drain(
+        Parser(
+          parser.side,
+          parser.limits,
+          Head(<<>>, 0, -1),
+          rest,
+          parser.methods
+        ),
+        [MessageEnd(), ..events]
+      )
+      _ -> {
+        let #(end, cursor, _) = _scan(data, left, -1)?
+        match end {
+          None -> {
+            let _ = _require(
+              bit_array.byte_size(data) <= parser.limits.max_header_bytes,
+              431,
+              "trailers exceed their limit"
+            )?
+            Ok(
+              #(
+                list.reverse(events),
+                Parser(
+                  parser.side,
+                  parser.limits,
+                  Chunks("trailers", cursor),
+                  data
+                  ,
+                  parser.methods
+                )
+              )
+            )
+          }
+          Some(end) -> {
+            let _ = _require(
+              end <= parser.limits.max_header_bytes,
+              431,
+              "trailers exceed their limit"
+            )?
+            let fields = _fields(
+              string.split(_text(_part(data, 0, end - 4)), "\r\n"),
+              parser.limits,
+              True
+            )?
+            _drain(
+              Parser(
+                parser.side,
+                parser.limits,
+                Head(<<>>, 0, -1),
+                _drop(data, end)
+                ,
+                parser.methods
+              ),
+              [MessageEnd(), Trailers(fields), ..events]
+            )
+          }
+        }
+      }
+    }
+    _ -> Error(Http1Error(500, "unknown chunk parser phase"))
+  }
+}
+
+_line(data: BitArray, at: Int) -> Result(Option(Int), Http1Error) {
+  match data {
+    <<13, 10, _:bytes>> -> Ok(Some(at))
+    <<13>> -> Ok(None)
+    <<13, _:bytes>> -> Error(Http1Error(400, "bare CR in chunk size"))
+    <<10, _:bytes>> -> Error(Http1Error(400, "bare LF in chunk size"))
+    <<_, rest:bytes>> -> _line(rest, at + 1)
+    <<>> -> Ok(None)
+    _ -> Error(Http1Error(400, "chunk metadata must contain whole bytes"))
+  }
+}
+
+_hex_digit(c: Int) -> Bool {
+  (
+    c >= 48 && c <= 57
+  ) || (c >= 65 && c <= 70) || (c >= 97 && c <= 102)
+}
+
+_forbidden_trailer(name: String) -> Bool {
+  list.contains(
+    [
+      "content-length",
+      "transfer-encoding",
+      "host",
+      "connection",
+      "trailer",
+      "upgrade",
+      "expect",
+      "authorization",
+      "proxy-authorization"
+    ],
+    name
+  )
+}
+
+_leading_break(buffer: BitArray) -> Bool {
+  match buffer {
+    <<13, 10, _:bytes>> -> True
+    <<13>> -> True
+    _ -> False
+  }
+}
+
+_require(condition: Bool, status: Int, message: String) -> Result(
+  Nil,
+  Http1Error
+) {
+  match condition {
+    True -> Ok(Nil)
+    False -> Error(Http1Error(status, message))
+  }
+}
+
+_min(a: Int, b: Int) -> Int {
+  match a < b {
+    True -> a
+    False -> b
+  }
+}
+
+_part(data: BitArray, start: Int, size: Int) -> BitArray {
+  let assert Ok(part) = bit_array.slice(data, start, size)
+  part
+}
+
+_drop(data: BitArray, count: Int) -> BitArray {
+  _part(data, count, bit_array.byte_size(data) - count)
+}
+
+// ASCII and UTF-8 fields take the common fast path. Other obs-text octets
+// remain accepted by mapping each Latin-1 octet to its Unicode code point.
+// BodyChunk always retains the original bytes, including non-UTF-8 payloads.
+_text(data: BitArray) -> String {
+  match bit_array.to_string(data) {
+    Ok(text) -> text
+    Error(_) -> {
+      let assert Ok(text) = bit_array.to_string(
+        bit_array.concat(_latin1(data, []))
+      )
+      text
+    }
+  }
+}
+
+_latin1(data: BitArray, acc: List(BitArray)) -> List(BitArray) {
+  match data {
+    <<c, rest:bytes>> -> {
+      let encoded = match c < 128 {
+        True -> <<c>>
+        False -> {
+          let assert Ok(high) = int.divide(c, 64)
+          <<(192 + high), (128 + c % 64)>>
+        }
+      }
+      _latin1(rest, [encoded, ..acc])
+    }
+    <<>> -> list.reverse(acc)
+    _ -> panic as "expected whole obs-text octets"
+  }
+}
+
+/// Validate application-supplied fields before they can become wire metadata.
+/// response_head is a convenience for trusted constants and asserts this result;
+/// a server should use this checked entry point for handler-supplied values.
+/// https://www.rfc-editor.org/rfc/rfc9112.html#section-4
+checked_response_head(
+  version: Version,
+  status: Int,
+  headers: List(#(String, String))
+) -> Result(BitArray, Http1Error) {
+  let _ = _require(
+    status >= 100 && status <= 599,
+    500,
+    "response status must be between 100 and 599"
+  )?
+  let lowered = list.map(headers, fn(field) {
+    #(string.lowercase(field.0), field.1)
+  })
+  let lengths = _values(lowered, "content-length")
+  let transfers = _values(lowered, "transfer-encoding")
+  let _ = _require(
+    list.is_empty(lengths) || list.is_empty(transfers),
+    500,
+    "response combines Content-Length and Transfer-Encoding"
+  )?
+  let _ = match _length(lengths) {
+    Ok(_) -> Ok(Nil)
+    Error(_) -> Error(Http1Error(500, "invalid response Content-Length"))
+  }?
+  let _ = _require(
+    (status >= 200 && status != 204) || (
+      list.is_empty(lengths) && list.is_empty(transfers)
+    ),
+    500,
+    "body framing is forbidden for this status"
+  )?
+  let fields = _write_fields(headers, False)?
+  Ok(<<_status_line(version, status):bytes, fields:bytes, "\r\n":utf8>>)
+}
+
+/// The head a server writes around an application's fields. The server owns
+/// framing: application Content-Length, Transfer-Encoding and Connection
+/// fields are dropped, and `content_length` and `connection` written instead.
+/// Names and values are still checked, so a handler cannot inject a line.
+/// Statuses below 200 are refused; 1xx responses are the server's business.
+serve_head(
+  version: Version,
+  status: Int,
+  headers: List(#(String, String)),
+  content_length: Option(Int),
+  connection: Option(String)
+) -> Result(BitArray, Http1Error) {
+  serve_head_dated(version, status, headers, content_length, connection, None)
+}
+
+/// `serve_head`, with the server's own Date field written as given. The
+/// date is trusted, so it is not validated like an application's fields.
+serve_head_dated(
+  version: Version,
+  status: Int,
+  headers: List(#(String, String)),
+  content_length: Option(Int),
+  connection: Option(String),
+  date: Option(String)
+) -> Result(BitArray, Http1Error) {
+  let _ = _require(
+    status >= 200 && status <= 599,
+    500,
+    "response status must be between 200 and 599"
+  )?
+  let start = match content_length {
+    Some(n) -> <<_status_line(version, status):bytes, "content-length: ":utf8, int.to_string(
+      n
+      ): utf8, "\r\n": utf8>>
+    None -> _status_line(version, status)
+  }
+  let start = match connection {
+    Some(value) -> <<start:bytes, "connection: ":utf8, value:utf8, "\r\n":utf8>>
+    None -> start
+  }
+  let start = match date {
+    Some(value) -> <<start:bytes, "date: ":utf8, value:utf8, "\r\n":utf8>>
+    None -> start
+  }
+  let bytes = _serve_fields(headers, start)?
+  Ok(<<bytes:bytes, "\r\n":utf8>>)
+}
+
+_serve_fields(headers: List(#(String, String)), acc: BitArray) -> Result(
+  BitArray,
+  Http1Error
+) {
+  match headers {
+    [] -> Ok(acc)
+    [#(name, value), ..rest] -> {
+      let bytes = <<name:utf8>>
+      let case = _name_case(bytes, 1)
+      let _ = _require(
+        case > 0 && !string.is_empty(name) && _value_octets(<<value:utf8>>),
+        500,
+        "invalid response field"
+      )?
+      let lower = match case {
+        2 -> string.lowercase(name)
+        _ -> name
+      }
+      match _owned_by_server(lower) {
+        True -> _serve_fields(rest, acc)
+        False -> _serve_fields(
+          rest,
+          <<acc:bytes, bytes:bytes, ": ":utf8, value:utf8, "\r\n":utf8>>
+        )
+      }
+    }
+  }
+}
+
+_owned_by_server(name: String) -> Bool {
+  match name {
+    "content-length" -> True
+    "transfer-encoding" -> True
+    "connection" -> True
+    _ -> False
+  }
+}
+
+_status_line(version: Version, status: Int) -> BitArray {
+  match #(version, status) {
+    #(Version.Http11, 200) -> <<"HTTP/1.1 200 OK\r\n":utf8>>
+    _ -> {
+      let version = match version {
+        Version.Http11 -> "HTTP/1.1"
+        Version.Http10 -> "HTTP/1.0"
+      }
+      let reason = _reason(status)
+      let status = int.to_string(status)
+      <<version:utf8, " ":utf8, status:utf8, " ":utf8, reason:utf8, "\r\n":utf8>>
+    }
+  }
+}
+
+_reason(status: Int) -> String {
+  match status {
+    100 -> "Continue"
+    101 -> "Switching Protocols"
+    200 -> "OK"
+    201 -> "Created"
+    204 -> "No Content"
+    304 -> "Not Modified"
+    400 -> "Bad Request"
+    404 -> "Not Found"
+    405 -> "Method Not Allowed"
+    408 -> "Request Timeout"
+    413 -> "Content Too Large"
+    414 -> "URI Too Long"
+    417 -> "Expectation Failed"
+    426 -> "Upgrade Required"
+    431 -> "Request Header Fields Too Large"
+    500 -> "Internal Server Error"
+    501 -> "Not Implemented"
+    503 -> "Service Unavailable"
+    505 -> "HTTP Version Not Supported"
+    _ -> ""
+  }
+}
+
+_write_fields(headers: List(#(String, String)), trailers: Bool) -> Result(
+  BitArray,
+  Http1Error
+) {
+  let fields = list.try_map(headers, fn(field) {
+    let _ = _require(
+      _token(field.0) && _field_value(field.1),
+      500,
+      "invalid response field"
+    )?
+    let _ = _require(
+      !trailers || !_forbidden_trailer(string.lowercase(field.0)),
+      500,
+      "field is forbidden in trailers"
+    )?
+    Ok(<<field.0:utf8, ": ":utf8, field.1:utf8, "\r\n":utf8>>)
+  })?
+  Ok(bit_array.concat(fields))
+}
+
+// RFC 9112 section 7.1.1. Quoted semicolons belong to a quoted value;
+// splitting every semicolon would mistake them for another extension.
+_extension(codes: List(Int)) -> Result(Nil, Http1Error) {
+  match _skip_ows(codes) {
+    [] -> _require(
+      list.is_empty(codes),
+      400,
+      "trailing whitespace in chunk extension"
+    )
+    [59, ..rest] -> {
+      let #(name, rest) = _take_token(_skip_ows(rest), [])
+      let _ = _require(
+        !list.is_empty(name),
+        400,
+        "chunk extension needs a token name"
+      )?
+      match _skip_ows(rest) {
+        [61, ..value] -> {
+          let rest = match _skip_ows(value) {
+            [34, ..quoted] -> _quoted_extension(quoted)
+            token -> {
+              let #(value, remaining) = _take_token(token, [])
+              let _ = _require(
+                !list.is_empty(value),
+                400,
+                "chunk extension needs a value"
+              )?
+              Ok(remaining)
+            }
+          }?
+          _extension(rest)
+        }
+        _ -> _extension(rest)
+      }
+    }
+    _ -> Error(Http1Error(400, "invalid chunk extension separator"))
+  }
+}
+
+_skip_ows(codes: List(Int)) -> List(Int) {
+  match codes {
+    [c, ..rest] if c == 32 || c == 9 -> _skip_ows(rest)
+    _ -> codes
+  }
+}
+
+_take_token(codes: List(Int), acc: List(Int)) -> #(List(Int), List(Int)) {
+  match codes {
+    [c, ..rest] -> match _token_octet(c) {
+      True -> _take_token(rest, [c, ..acc])
+      False -> #(list.reverse(acc), codes)
+    }
+    [] -> #(list.reverse(acc), [])
+  }
+}
+
+// A fixed grammar alphabet is a scalar decision, not a generic list search.
+// This also serves chunk-extension tokens, so one predicate defines tchar.
+_token_octet(c: Int) -> Bool {
+  match (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) {
+    True -> True
+    False -> match c {
+      33 -> True
+      35 -> True
+      36 -> True
+      37 -> True
+      38 -> True
+      39 -> True
+      42 -> True
+      43 -> True
+      45 -> True
+      46 -> True
+      94 -> True
+      95 -> True
+      96 -> True
+      124 -> True
+      126 -> True
+      _ -> False
+    }
+  }
+}
+
+_quoted_extension(codes: List(Int)) -> Result(List(Int), Http1Error) {
+  match codes {
+    [34, ..rest] -> Ok(rest)
+    [92, c, ..rest] -> {
+      let _ = _require(
+        c == 9 || (c >= 32 && c != 127),
+        400,
+        "invalid quoted chunk extension escape"
+      )?
+      _quoted_extension(rest)
+    }
+    [c, ..rest] if c == 9 || (c >= 32 && c != 92 && c != 127) -> _quoted_extension(
+      rest
+    )
+    _ -> Error(Http1Error(400, "unfinished or invalid quoted chunk extension"))
+  }
+}

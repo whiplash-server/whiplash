@@ -1,0 +1,930 @@
+//// WebSocket, the conversation that stays open (RFC 6455).
+////
+//// Sans-IO like its siblings: a `Reader` turns bytes into messages,
+//// reassembling fragments and answering nothing on its own; the frame
+//// writers turn messages into bytes. The handshake helpers check an upgrade
+//// request and compute `Sec-WebSocket-Accept`, over HTTP/1.1 (RFC 6455
+//// section 4) or an HTTP/2 extended CONNECT (RFC 8441).
+////
+//// permessage-deflate (RFC 7692) is negotiated by `negotiate_deflate` and
+//// applied by the reader and writer when both ends agreed to it.
+
+// SPDX-License-Identifier: Apache-2.0
+
+module websocket
+
+import pooka/bit
+import pooka/bit_array
+import pooka/list
+import pooka/int
+import pooka/string
+
+external _Crypto from erlang "whiplash_websocket_crypto" {
+  accept(key: String) -> String
+
+  valid_key(key: String) -> Bool
+
+  inflate(data: BitArray, dictionary: BitArray, window: Int, limit: Int) -> Result(
+    #(BitArray, BitArray),
+    Int
+  )
+
+  deflate(data: BitArray, dictionary: BitArray, window: Int) -> Result(
+    #(BitArray, BitArray),
+    Int
+  )
+}
+
+/// The opcodes of RFC 6455 section 5.2.
+enum Opcode {
+  Continuation,
+  Text,
+  Binary,
+  Close,
+  Ping,
+  Pong
+}
+
+/// One frame as it is on the wire, after unmasking.
+class Frame(fin: Bool, rsv1: Bool, opcode: Opcode, payload: BitArray)
+
+/// A complete message, once its fragments have arrived.
+class Message {}
+
+class TextMessage(text: String) is Message
+
+class BinaryMessage(data: BitArray) is Message
+
+class PingMessage(data: BitArray) is Message
+
+class PongMessage(data: BitArray) is Message
+
+/// The peer is closing: a code, when it sent one, and a reason.
+class CloseMessage(code: Option(Int), reason: String) is Message
+
+/// Why the bytes were refused, with the close code to answer with: 1002
+/// for a protocol error, 1007 for text that is not UTF-8, 1009 for a message
+/// too big.
+class WebsocketError(code: Int, message: String)
+
+/// Which end of the connection this is. A server requires masked frames
+/// from its clients; a client requires unmasked ones.
+enum Role {
+  Server,
+  Client
+}
+
+/// permessage-deflate's parameters, as both ends agreed them.
+class Deflate(
+  server_no_context_takeover: Bool,
+  client_no_context_takeover: Bool,
+  server_max_window_bits: Int,
+  client_max_window_bits: Int
+)
+
+/// A reader of one connection's frames, with a message half assembled.
+class Reader(
+  role: Role,
+  max_message: Int,
+  deflate: Option(Deflate),
+  buffer: BitArray,
+  fragments: List(Frame),
+  kind: Option(Opcode),
+  size: Int,
+  utf8_tail: BitArray,
+  closed: Bool,
+  compressed: Bool,
+  dictionary: BitArray
+)
+
+/// What an upgrade request asked for, once checked.
+class Upgrade(key: String, protocols: List(String), extensions: List(String))
+
+/// A reader for one end of a connection, refusing messages over
+/// `max_message` bytes.
+reader(role: Role, max_message: Int) -> Reader {
+  Reader(role, max_message, None, <<>>, [], None, 0, <<>>, False, False, <<>>)
+}
+
+/// The same reader, inflating compressed messages.
+with_deflate(reader: Reader, deflate: Deflate) -> Reader {
+  Reader(
+    reader.role,
+    reader.max_message,
+    Some(deflate),
+    reader.buffer,
+    reader.fragments,
+    reader.kind,
+    reader.size,
+    reader.utf8_tail,
+    reader.closed,
+    reader.compressed,
+    reader.dictionary
+  )
+}
+
+/// Feed bytes, and get every message they complete.
+feed(reader: Reader, bytes: BitArray) -> Result(
+  #(List(Message), Reader),
+  WebsocketError
+) {
+  match reader.max_message < 0 {
+    True -> Error(WebsocketError(1009, "negative message limit"))
+    False -> _feed(reader, <<reader.buffer:bits, bytes:bits>>, [])
+  }
+}
+
+/// One frame, from its bytes, and the bytes after it. `Ok(None)` when more
+/// bytes are needed.
+decode_frame(role: Role, bytes: BitArray) -> Result(
+  Option(#(Frame, BitArray)),
+  WebsocketError
+) {
+  _decode(reader(role, 9223372036854775807), bytes)
+}
+
+/// A frame's bytes. A client passes the four bytes of its mask; a server
+/// passes `None`.
+encode_frame(frame: Frame, mask: Option(BitArray)) -> BitArray {
+  let op = _opcode_number(frame.opcode)
+  let length = bit_array.byte_size(frame.payload)
+  let _ = match (op >= 8 && (!frame.fin || frame.rsv1 || length > 125)) || (
+    frame.rsv1 && op != 1 && op != 2
+  ) {
+    True -> panic as "invalid WebSocket frame"
+    False -> Nil
+  }
+  let fin = match frame.fin {
+    True -> 128
+    False -> 0
+  }
+  let rsv = match frame.rsv1 {
+    True -> 64
+    False -> 0
+  }
+  let masked = match mask {
+    Some(_) -> 128
+    None -> 0
+  }
+  let head = match length {
+    size if size < 126 -> <<fin + rsv + op, masked + size>>
+    size if size < 65536 -> <<fin + rsv + op, masked + 126, size:16>>
+    size -> <<fin + rsv + op, masked + 127, size:64>>
+  }
+  match mask {
+    None -> <<head:bits, frame.payload:bits>>
+    Some(<<key:32>>) -> <<head:bits, key:32, _mask(frame.payload, key, <<>>):bits>>
+    Some(_) -> panic as "a WebSocket mask must contain four bytes"
+  }
+}
+
+/// A text message as one unmasked frame, as servers send them.
+text(text: String) -> BitArray {
+  encode_frame(Frame(True, False, Opcode.Text, <<text:utf8>>), None)
+}
+
+/// A binary message as one unmasked frame.
+binary(data: BitArray) -> BitArray {
+  encode_frame(Frame(True, False, Opcode.Binary, data), None)
+}
+
+/// A close frame with a code and a reason.
+close(code: Int, reason: String) -> BitArray {
+  encode_frame(Frame(True, False, Opcode.Close, <<code:16, reason:utf8>>), None)
+}
+
+/// `Sec-WebSocket-Accept` for a `Sec-WebSocket-Key`: the key and the GUID
+/// of RFC 6455, hashed with SHA-1, in base64.
+accept_key(key: String) -> String {
+  _Crypto.accept(key)
+}
+
+/// Check an HTTP/1.1 upgrade request's method and headers (RFC 6455
+/// section 4.2.1).
+check_upgrade(method: String, headers: List(#(String, String))) -> Result(
+  Upgrade,
+  WebsocketError
+) {
+  let host = _single(headers, "host")?
+  let key = _single(headers, "sec-websocket-key")?
+  let version = _single(headers, "sec-websocket-version")?
+  let _ = _require(
+    method == "GET" && host != "" && version == "13" && _Crypto.valid_key(key),
+    "invalid WebSocket method, host, version, or key"
+  )?
+  let _ = _require(
+    list.contains(_tokens(headers, "upgrade", True), "websocket") && list.contains(
+      _tokens(headers, "connection", True),
+      "upgrade"
+    ),
+    "missing WebSocket upgrade tokens"
+  )?
+  let protocols = _tokens(headers, "sec-websocket-protocol", False)
+  let _ = _require(
+    list.all(protocols, _token) && list.length(list.unique(protocols)) == list.length(
+      protocols
+    ),
+    "invalid or duplicate subprotocol"
+  )?
+  Ok(
+    Upgrade(key, protocols, _tokens(headers, "sec-websocket-extensions", False))
+  )
+}
+
+/// Check an HTTP/2 extended CONNECT's pseudo-headers and headers (RFC 8441
+/// section 4). There is no key, so `Upgrade.key` is empty.
+check_connect(headers: List(#(String, String))) -> Result(
+  Upgrade,
+  WebsocketError
+) {
+  let method = _single(headers, ":method")?
+  let protocol = _single(headers, ":protocol")?
+  let scheme = _single(headers, ":scheme")?
+  let path = _single(headers, ":path")?
+  let authority = _single(headers, ":authority")?
+  let version = _single(headers, "sec-websocket-version")?
+  let _ = _require(
+    method == "CONNECT" && protocol == "websocket" && (
+      scheme == "http" || scheme == "https"
+    ) && string.starts_with(path, "/") && authority != "" && version == "13",
+    "invalid extended CONNECT"
+  )?
+  let _ = _require(
+    _values(headers, "connection") == [] && _values(headers, "upgrade") == [] && _values(
+      headers,
+      "sec-websocket-key"
+    ) == [],
+    "HTTP/1 upgrade fields in extended CONNECT"
+  )?
+  let protocols = _tokens(headers, "sec-websocket-protocol", False)
+  let _ = _require(
+    list.all(protocols, _token) && list.length(list.unique(protocols)) == list.length(
+      protocols
+    ),
+    "invalid or duplicate subprotocol"
+  )?
+  Ok(
+    Upgrade("", protocols, _tokens(headers, "sec-websocket-extensions", False))
+  )
+}
+
+/// Agree to a client's permessage-deflate offer, or not (RFC 7692
+/// section 7.1).
+negotiate_deflate(offers: List(String)) -> Option(#(Deflate, String)) {
+  match offers {
+    [] -> None
+    [offer, ..rest] -> match string.split(offer, ";") {
+      [name, ..parameters] if string.trim(name) == "permessage-deflate" -> match _parameters(
+        parameters,
+        Deflate(False, False, 15, 15),
+        []
+      ) {
+        None -> negotiate_deflate(rest)
+        Some(config) -> Some(#(config, _deflate_answer(config)))
+      }
+      _ -> negotiate_deflate(rest)
+    }
+  }
+}
+
+// Decode the header before waiting for the payload. An enormous announced
+// length is refused without letting it grow the reader's retained buffer.
+// RFC 6455 sections 5.2, 5.5 and 10.4.
+_decode(reader: Reader, bytes: BitArray) -> Result(
+  Option(#(Frame, BitArray)),
+  WebsocketError
+) {
+  match bytes {
+    <<fin:1, rsv1:1, rsv2:1, rsv3:1, op:4, masked:1, short:7, rest:bytes>> -> {
+      let opcode = _opcode(op)?
+      let control = op >= 8
+      let _ = _require(
+        rsv2 == 0 && rsv3 == 0 && (
+          rsv1 == 0 || (reader.deflate != None && (op == 1 || op == 2))
+        ),
+        "reserved WebSocket bit"
+      )?
+      let _ = _require(
+        !control || (fin == 1 && short <= 125 && rsv1 == 0),
+        "invalid control frame"
+      )?
+      let _ = _require(
+        (reader.role == Role.Server && masked == 1) || (
+          reader.role == Role.Client && masked == 0
+        ),
+        "incorrect WebSocket masking"
+      )?
+      let extended = match short {
+        126 -> match rest {
+          <<length:16, tail:bytes>> -> {
+            let _ = _require(length >= 126, "nonminimal frame length")?
+            Ok(Some(#(length, tail)))
+          }
+          _ -> Ok(None)
+        }
+        127 -> match rest {
+          <<length:64, tail:bytes>> -> {
+            let _ = _require(
+              length >= 65536 && length <= 9223372036854775807,
+              "invalid 64-bit frame length"
+            )?
+            Ok(Some(#(length, tail)))
+          }
+          _ -> Ok(None)
+        }
+        length -> Ok(Some(#(length, rest)))
+      }?
+      match extended {
+        None -> Ok(None)
+        Some(#(length, rest)) -> {
+          let _ = match !control && length > _wire_limit(
+            reader,
+            reader.compressed || rsv1 == 1
+          ) - reader.size {
+            True -> Error(
+              WebsocketError(1009, "WebSocket message exceeds its limit")
+            )
+            False -> Ok(Nil)
+          }?
+          match masked {
+            0 -> match rest {
+              <<payload:size(length)-bytes, tail:bytes>> -> Ok(
+                Some(#(Frame(fin == 1, rsv1 == 1, opcode, payload), tail))
+              )
+              _ -> Ok(None)
+            }
+            _ -> match rest {
+              <<key:32, payload:size(length)-bytes, tail:bytes>> -> Ok(
+                Some(
+                  #(
+                    Frame(
+                      fin == 1,
+                      rsv1 == 1,
+                      opcode,
+                      _mask(payload, key, <<>>)
+                    ),
+                    tail
+                  )
+                )
+              )
+              _ -> Ok(None)
+            }
+          }
+        }
+      }
+    }
+    _ -> Ok(None)
+  }
+}
+
+_opcode(value: Int) -> Result(Opcode, WebsocketError) {
+  match value {
+    0 -> Ok(Opcode.Continuation)
+    1 -> Ok(Opcode.Text)
+    2 -> Ok(Opcode.Binary)
+    8 -> Ok(Opcode.Close)
+    9 -> Ok(Opcode.Ping)
+    10 -> Ok(Opcode.Pong)
+    _ -> Error(WebsocketError(1002, "reserved WebSocket opcode"))
+  }
+}
+
+_opcode_number(opcode: Opcode) -> Int {
+  match opcode {
+    Opcode.Continuation -> 0
+    Opcode.Text -> 1
+    Opcode.Binary -> 2
+    Opcode.Close -> 8
+    Opcode.Ping -> 9
+    Opcode.Pong -> 10
+  }
+}
+
+// The mask repeats every four octets; move a word at a time and handle
+// only its last zero to three bytes separately (section 5.3).
+_mask(bytes: BitArray, key: Int, acc: BitArray) -> BitArray {
+  match bytes {
+    <<word:32, rest:bytes>> -> _mask(
+      rest,
+      key,
+      <<acc:bits, bit.xor(word, key):32>>
+    )
+    <<a, b, c>> -> {
+      let <<x, y, z, _>> = <<key:32>>
+      <<acc:bits, bit.xor(a, x), bit.xor(b, y), bit.xor(c, z)>>
+    }
+    <<a, b>> -> {
+      let <<x, y, _, _>> = <<key:32>>
+      <<acc:bits, bit.xor(a, x), bit.xor(b, y)>>
+    }
+    <<a>> -> {
+      let <<x, _, _, _>> = <<key:32>>
+      <<acc:bits, bit.xor(a, x)>>
+    }
+    _ -> acc
+  }
+}
+
+_feed(reader: Reader, bytes: BitArray, messages: List(Message)) -> Result(
+  #(List(Message), Reader),
+  WebsocketError
+) {
+  match reader.closed {
+    True -> Ok(
+      #(
+        list.reverse(messages),
+        Reader(
+          reader.role,
+          reader.max_message,
+          reader.deflate,
+          <<>>,
+          [],
+          None,
+          0,
+          <<>>,
+          True,
+          False,
+          <<>>
+        )
+      )
+    )
+    False -> match _decode(reader, bytes)? {
+      None -> Ok(
+        #(
+          list.reverse(messages),
+          Reader(
+            reader.role,
+            reader.max_message,
+            reader.deflate,
+            bytes,
+            reader.fragments,
+            reader.kind,
+            reader.size,
+            reader.utf8_tail,
+            False,
+            reader.compressed,
+            reader.dictionary
+          )
+        )
+      )
+      Some(#(frame, rest)) -> match frame.opcode {
+        Opcode.Ping -> _feed(
+          reader,
+          rest,
+          [PingMessage(frame.payload), ..messages]
+        )
+        Opcode.Pong -> _feed(
+          reader,
+          rest,
+          [PongMessage(frame.payload), ..messages]
+        )
+        Opcode.Close -> {
+          let message = _close_message(frame.payload)?
+          let closed = Reader(
+            reader.role,
+            reader.max_message,
+            reader.deflate,
+            <<>>,
+            [],
+            None,
+            0,
+            <<>>,
+            True,
+            False,
+            <<>>
+          )
+          Ok(#(list.reverse([message, ..messages]), closed))
+        }
+        _ -> {
+          let kind = match #(reader.kind, frame.opcode) {
+            #(None, Opcode.Continuation) -> Error(
+              WebsocketError(1002, "continuation without a message")
+            )
+            #(Some(kind), Opcode.Continuation) -> Ok(kind)
+            #(Some(_), _) -> Error(
+              WebsocketError(1002, "new message before continuation ends")
+            )
+            #(None, kind) -> Ok(kind)
+          }?
+          let compressed = reader.compressed || frame.rsv1
+          let tail = match kind == Opcode.Text && !compressed {
+            True -> _utf8(<<reader.utf8_tail:bits, frame.payload:bits>>)?
+            False -> <<>>
+          }
+          let fragments = match frame.payload == <<>> {
+            True -> reader.fragments
+            False -> [frame, ..reader.fragments]
+          }
+          match frame.fin {
+            False -> _feed(
+              Reader(
+                reader.role,
+                reader.max_message,
+                reader.deflate,
+                <<>>,
+                fragments,
+                Some(kind),
+                reader.size + bit_array.byte_size(frame.payload),
+                tail,
+                False,
+                compressed,
+                reader.dictionary
+              ),
+              rest,
+              messages
+            )
+            True -> {
+              let _ = match tail == <<>> {
+                True -> Ok(Nil)
+                False -> Error(WebsocketError(1007, "incomplete UTF-8 message"))
+              }?
+              let payload = bit_array.concat(
+                list.map(list.reverse(fragments), fn(frame) { frame.payload })
+              )
+              let #(payload, dictionary) = match compressed {
+                False -> Ok(#(payload, reader.dictionary))
+                True -> {
+                  let assert Some(config) = reader.deflate
+                  let #(window, reset) = _direction(reader.role, config, True)
+                  match _Crypto.inflate(
+                    payload,
+                    reader.dictionary,
+                    window,
+                    reader.max_message
+                  ) {
+                    Ok(#(plain, dictionary)) -> Ok(#(plain, match reset {
+                      True -> <<>>
+                      False -> dictionary
+                    }))
+                    Error(code) -> Error(
+                      WebsocketError(
+                        code,
+                        "invalid or oversized compressed WebSocket message"
+                      )
+                    )
+                  }
+                }
+              }?
+              let message = match kind {
+                Opcode.Text -> match bit_array.to_string(payload) {
+                  Ok(text) -> Ok(TextMessage(text))
+                  Error(_) -> Error(
+                    WebsocketError(1007, "invalid UTF-8 message")
+                  )
+                }
+                _ -> Ok(BinaryMessage(payload))
+              }?
+              let reader = Reader(
+                reader.role,
+                reader.max_message,
+                reader.deflate,
+                <<>>,
+                [],
+                None,
+                0,
+                <<>>,
+                False,
+                False,
+                dictionary
+              )
+              _feed(reader, rest, [message, ..messages])
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+// Keep at most three trailing bytes when a code point crosses a fragment.
+// Reject overlong encodings, surrogate halves, and values above U+10FFFF
+// immediately, rather than waiting for an attacker to finish the message.
+_utf8(bytes: BitArray) -> Result(BitArray, WebsocketError) {
+  match bytes {
+    <<>> -> Ok(<<>>)
+    <<a, rest:bytes>> if a < 0x80 -> _utf8(rest)
+    <<a, b, rest:bytes>> if a >= 0xc2 && a <= 0xdf && b >= 0x80 && b <= 0xbf -> _utf8(
+      rest
+    )
+    <<a, b, c, rest:bytes>> if a >= 0xe0 && a <= 0xef && _prefix(a, b) && c >= 0x80 && c <= 0xbf -> _utf8(
+      rest
+    )
+    <<a, b, c, d, rest:bytes>> if a >= 0xf0 && a <= 0xf4 && _prefix(a, b) && c >= 0x80 && c <= 0xbf && d >= 0x80 && d <= 0xbf -> _utf8(
+      rest
+    )
+    <<a>> if a >= 0xc2 && a <= 0xf4 -> Ok(bytes)
+    <<a, b>> if _prefix(a, b) -> Ok(bytes)
+    <<a, b, c>> if a >= 0xf0 && a <= 0xf4 && _prefix(a, b) && c >= 0x80 && c <= 0xbf -> Ok(
+      bytes
+    )
+    _ -> Error(WebsocketError(1007, "invalid UTF-8 message"))
+  }
+}
+
+_prefix(a: Int, b: Int) -> Bool {
+  match a {
+    0xe0 -> b >= 0xa0 && b <= 0xbf
+    value if value >= 0xe1 && value <= 0xef && value != 0xed -> b >= 0x80 && b <= 0xbf
+    0xed -> b >= 0x80 && b <= 0x9f
+    0xf0 -> b >= 0x90 && b <= 0xbf
+    value if value >= 0xf1 && value <= 0xf3 -> b >= 0x80 && b <= 0xbf
+    0xf4 -> b >= 0x80 && b <= 0x8f
+    _ -> False
+  }
+}
+
+_close_message(payload: BitArray) -> Result(Message, WebsocketError) {
+  match payload {
+    <<>> -> Ok(CloseMessage(None, ""))
+    <<code:16, reason:bytes>> -> {
+      let _ = _require(
+        (
+          code >= 1000 && code <= 1014 && code != 1004 && code != 1005 && code != 1006
+        ) || (code >= 3000 && code <= 4999),
+        "invalid WebSocket close code"
+      )?
+      match bit_array.to_string(reason) {
+        Ok(reason) -> Ok(CloseMessage(Some(code), reason))
+        Error(_) -> Error(WebsocketError(1007, "invalid UTF-8 close reason"))
+      }
+    }
+    _ -> Error(WebsocketError(1002, "one-byte close payload"))
+  }
+}
+
+_require(condition: Bool, message: String) -> Result(Nil, WebsocketError) {
+  match condition {
+    True -> Ok(Nil)
+    False -> Error(WebsocketError(1002, message))
+  }
+}
+
+_values(headers: List(#(String, String)), name: String) -> List(String) {
+  list.filter_map(headers, fn(pair) {
+    let #(key, value) = pair
+    match string.lowercase(key) == name {
+      True -> Some(string.trim(value))
+      False -> None
+    }
+  })
+}
+
+_single(headers: List(#(String, String)), name: String) -> Result(
+  String,
+  WebsocketError
+) {
+  match _values(headers, name) {
+    [value] -> Ok(value)
+    _ -> Error(WebsocketError(1002, "missing or duplicate " + name))
+  }
+}
+
+_tokens(headers: List(#(String, String)), name: String, lower: Bool) -> List(
+  String
+) {
+  list.flat_map(_values(headers, name), fn(value) {
+    list.map(string.split(value, ","), fn(token) {
+      let token = string.trim(token)
+      match lower {
+        True -> string.lowercase(token)
+        False -> token
+      }
+    })
+  })
+}
+
+_token(value: String) -> Bool {
+  value != "" && _token_bytes(<<value:utf8>>)
+}
+
+_token_bytes(bytes: BitArray) -> Bool {
+  match bytes {
+    <<>> -> True
+    <<c, rest:bytes>> -> {
+      let valid = (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (
+        c >= 97 && c <= 122
+      ) || list.contains(
+        [33, 35, 36, 37, 38, 39, 42, 43, 45, 46, 94, 95, 96, 124, 126],
+        c
+      )
+      valid && _token_bytes(rest)
+    }
+    _ -> False
+  }
+}
+
+// Compressed bytes have a separate finite allowance for incompressible input.
+// Expanded bytes are capped independently inside zlib:safeInflate/2. Neither
+// a forged length nor a small compression bomb can bypass the message limit.
+_wire_limit(reader: Reader, compressed: Bool) -> Int {
+  match compressed {
+    True -> reader.max_message * 2 + 64
+    False -> reader.max_message
+  }
+}
+
+_direction(role: Role, config: Deflate, incoming: Bool) -> #(Int, Bool) {
+  match (role == Role.Server && incoming) || (role == Role.Client && !incoming) {
+    True -> #(config.client_max_window_bits, config.client_no_context_takeover)
+    False -> #(config.server_max_window_bits, config.server_no_context_takeover)
+  }
+}
+
+/// Compression's outgoing dictionary, kept as ordinary bytes. Values do not
+/// hide live zlib handles: taking a new Writer never mutates its predecessor.
+class Writer(role: Role, deflate: Option(Deflate), dictionary: BitArray)
+
+writer(role: Role, deflate: Option(Deflate)) -> Writer {
+  Writer(role, deflate, <<>>)
+}
+
+/// Encode a message and return the writer for the next one. A client supplies
+/// a fresh unpredictable four-byte mask for each call; a server supplies None.
+///
+/// ```pooka
+/// let state = websocket.writer(websocket.Role.Server, None)
+/// let assert Ok(#(bytes, _)) = websocket.write(state, TextMessage("hello"), None)
+/// ```
+write(writer: Writer, message: Message, mask: Option(BitArray)) -> Result(
+  #(BitArray, Writer),
+  WebsocketError
+) {
+  let _ = _require(
+    (writer.role == Role.Client && mask != None) || (
+      writer.role == Role.Server && mask == None
+    ),
+    "incorrect outgoing masking"
+  )?
+  let _ = _require(
+    match mask {
+      None -> True
+      Some(key) -> bit_array.byte_size(key) == 4 && bit_array.bit_size(key) == 32
+    },
+    "a mask needs four bytes"
+  )?
+  let #(opcode, payload) = match message {
+    TextMessage(text) -> #(Opcode.Text, <<text:utf8>>)
+    BinaryMessage(bytes) -> #(Opcode.Binary, bytes)
+    PingMessage(bytes) -> #(Opcode.Ping, bytes)
+    PongMessage(bytes) -> #(Opcode.Pong, bytes)
+    CloseMessage(None, reason) -> #(Opcode.Close, <<reason:utf8>>)
+    CloseMessage(Some(code), reason) -> #(
+      Opcode.Close,
+      <<code:16, reason:utf8>>
+    )
+  }
+  let control = _opcode_number(opcode) >= 8
+  let _ = _require(
+    bit_array.bit_size(payload) % 8 == 0 && (
+      !control || bit_array.byte_size(payload) <= 125
+    ),
+    "invalid outgoing payload"
+  )?
+  let _ = match message {
+    CloseMessage(None, reason) -> _require(
+      reason == "",
+      "close reason without a status code"
+    )
+    CloseMessage(Some(_), _) -> {
+      let _ = _close_message(payload)?
+      Ok(Nil)
+    }
+    _ -> Ok(Nil)
+  }?
+  match writer.deflate {
+    Some(config) if !control -> {
+      let #(window, reset) = _direction(writer.role, config, False)
+      // zlib cannot encode an eight-bit raw window reliably. Compression is
+      // optional per message, so send an ordinary frame for that agreement.
+      match window == 8 {
+        True -> Ok(
+          #(encode_frame(Frame(True, False, opcode, payload), mask), writer)
+        )
+        False -> match _Crypto.deflate(payload, writer.dictionary, window) {
+          Error(code) -> Error(
+            WebsocketError(code, "invalid compression configuration")
+          )
+          Ok(#(compressed, dictionary)) -> Ok(
+            #(
+              encode_frame(Frame(True, True, opcode, compressed), mask),
+              Writer(writer.role, writer.deflate, match reset {
+                True -> <<>>
+                False -> dictionary
+              })
+            )
+          )
+        }
+      }
+    }
+    _ -> Ok(#(encode_frame(Frame(True, False, opcode, payload), mask), writer))
+  }
+}
+
+_parameters(parts: List(String), config: Deflate, seen: List(String)) -> Option(
+  Deflate
+) {
+  match parts {
+    [] -> Some(config)
+    [part, ..rest] -> {
+      let #(name, value) = match string.split_once(string.trim(part), "=") {
+        None -> #(string.trim(part), None)
+        Some(#(name, value)) -> #(string.trim(name), Some(string.trim(value)))
+      }
+      match list.contains(seen, name) {
+        True -> None
+        False -> {
+          let next = match #(name, value) {
+            #("server_no_context_takeover", None) -> Some(
+              Deflate(
+                True,
+                config.client_no_context_takeover,
+                config.server_max_window_bits,
+                config.client_max_window_bits
+              )
+            )
+            #("client_no_context_takeover", None) -> Some(
+              Deflate(
+                config.server_no_context_takeover,
+                True,
+                config.server_max_window_bits,
+                config.client_max_window_bits
+              )
+            )
+            #("client_max_window_bits", None) -> Some(config)
+            #("server_max_window_bits", Some(value)) -> match _window(value) {
+              None -> None
+              Some(bits) -> Some(
+                Deflate(
+                  config.server_no_context_takeover,
+                  config.client_no_context_takeover,
+                  bits,
+                  config.client_max_window_bits
+                )
+              )
+            }
+            #("client_max_window_bits", Some(value)) -> match _window(value) {
+              None -> None
+              Some(bits) -> Some(
+                Deflate(
+                  config.server_no_context_takeover,
+                  config.client_no_context_takeover,
+                  config.server_max_window_bits,
+                  bits
+                )
+              )
+            }
+            _ -> None
+          }
+          match next {
+            None -> None
+            Some(config) -> _parameters(rest, config, [name, ..seen])
+          }
+        }
+      }
+    }
+  }
+}
+
+_window(text: String) -> Option(Int) {
+  let bytes = <<text:utf8>>
+  let text = match bytes {
+    <<34, rest:bytes>> -> match bit_array.byte_size(rest) {
+      size if size > 0 -> {
+        let count = size - 1
+        let assert <<value:size(count)-bytes, last>> = rest
+        match #(last, bit_array.to_string(value)) {
+          #(34, Ok(text)) -> text
+          _ -> ""
+        }
+      }
+      _ -> ""
+    }
+    _ -> text
+  }
+  match int.parse(text) {
+    Ok(bits) if bits >= 8 && bits <= 15 && text == int.to_string(bits) -> Some(
+      bits
+    )
+    _ -> None
+  }
+}
+
+_deflate_answer(config: Deflate) -> String {
+  let server = match config.server_no_context_takeover {
+    True -> "; server_no_context_takeover"
+    False -> ""
+  }
+  let client = match config.client_no_context_takeover {
+    True -> "; client_no_context_takeover"
+    False -> ""
+  }
+  let server_bits = match config.server_max_window_bits {
+    15 -> ""
+    bits -> "; server_max_window_bits=" + int.to_string(bits)
+  }
+  let client_bits = match config.client_max_window_bits {
+    15 -> ""
+    bits -> "; client_max_window_bits=" + int.to_string(bits)
+  }
+  "permessage-deflate" + server + client + server_bits + client_bits
+}

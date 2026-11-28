@@ -1,0 +1,310 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//// Bodies that are not all there at once: streamed responses, server-sent
+//// events, files, and request bodies read as they arrive.
+////
+//// A `Stream` is a status, fields and a producer. The producer runs in its
+//// own process and writes through an `Output`, which waits whenever the
+//// client is slower than the producer, so a fast source never piles up in
+//// memory. Chunks larger than 64 KiB are split on the way. The `Output`
+//// belongs to that process; do not hand it to another one.
+////
+//// ```pooka
+//// body.Stream(200, [#("content-type", "text/plain")], fn(output) {
+////   let _ = output.send(<<"tick\n":utf8>>)?
+////   output.send(<<"tock\n":utf8>>)
+//// })
+//// ```
+module body
+
+import pooka/bit_array
+import pooka/int as pooka_int
+import pooka/string as pooka_string
+import pooka/list as pooka_list
+
+/// Where a producer writes. Each call returns an error once the client has
+/// gone; a producer should stop then.
+class Output(post: fn(BitArray) -> Result(Nil, String)) {
+  /// Send one server-sent event.
+  event(value: Event) -> Result(Nil, String) {
+    let bytes = encode_event(value)?
+    send(bytes)
+  }
+
+  /// Send an event-stream comment, which keeps a quiet connection open
+  /// through proxies without the client seeing an event.
+  heartbeat(text: String) -> Result(Nil, String) {
+    send(comment(text))
+  }
+
+  /// Send bytes, waiting while the client catches up.
+  send(bytes: BitArray) -> Result(Nil, String) {
+    match bit_array.bit_size(bytes) % 8 == 0 {
+      False -> Error("stream chunks must contain whole bytes")
+      True -> _parts(bytes, post)
+    }
+  }
+}
+
+/// A response produced a piece at a time: its status, its fields, and the
+/// producer that writes the body. Whiplash adds the framing; a producer that
+/// returns an error ends the response early.
+class Stream(
+  status: Int,
+  headers: List(#(String, String)),
+  run: fn(Output) -> Result(Nil, String)
+) {
+  /// A regular file's path and size when this stream sends one unchanged, so
+  /// the connection may read it whole or hand it to the kernel (sendfile).
+  file() -> Option(#(String, Int)) {
+    None
+  }
+}
+
+class _FileStream is Stream {
+  let path: String
+  let size: Int
+
+  new(
+    status: Int,
+    headers: List(#(String, String)),
+    run: fn(Output) -> Result(Nil, String),
+    path: String,
+    size: Int
+  ) {
+    super.new(status, headers, run)
+    self.path = path
+    self.size = size
+  }
+
+  file() -> Option(#(String, Int)) {
+    Some(#(path, size))
+  }
+}
+
+/// A finite stream is useful for generated data without concatenating it all.
+chunks(status: Int, headers: List(#(String, String)), chunks: List(BitArray)) -> Stream {
+  Stream(status, headers, fn(output) { _chunks(chunks, output) })
+}
+
+_chunks(chunks: List(BitArray), output: Output) -> Result(Nil, String) {
+  match chunks {
+    [] -> Ok(Nil)
+    [chunk, ..rest] -> {
+      let _ = output.send(chunk)?
+      _chunks(rest, output)
+    }
+  }
+}
+
+_parts(bytes: BitArray, post: fn(BitArray) -> Result(Nil, String)) -> Result(
+  Nil,
+  String
+) {
+  match bytes {
+    <<>> -> Ok(Nil)
+    <<first:size(65536)-bytes, rest:bytes>> -> {
+      let _ = post(first)?
+      _parts(rest, post)
+    }
+    _ -> post(bytes)
+  }
+}
+
+/// An open file handle, used by file streams.
+class File {}
+
+external _Files from erlang "whiplash_file" {
+  size(path: String) -> Result(Int, String)
+
+  open(path: String) -> Result(File, String)
+
+  read(file: File) -> Result(Option(BitArray), String)
+
+  close(file: File) -> Nil
+
+  read_all(path: String) -> Result(BitArray, String)
+}
+
+/// A whole small file, as one binary. The connection checks its length
+/// against the size announced when the stream was made.
+read_file(path: String) -> Result(BitArray, String) {
+  _Files.read_all(path)
+}
+
+/// A regular file, read in bounded chunks by the supervised producer. A file
+/// changed after inspection must still satisfy the declared response length;
+/// the connection closes/resets on a mismatch rather than corrupting a pipeline.
+file(path: String, content_type: String) -> Result(Stream, String) {
+  let size = _Files.size(path)?
+  Ok(
+    _FileStream(
+      200,
+      [
+        #("content-type", content_type),
+        #("content-length", pooka_int.to_string(size))
+      ],
+      fn(output) {
+        let source = _Files.open(path)?
+        let result = _file_chunks(source, output)
+        _Files.close(source)
+        result
+      },
+      path,
+      size
+    )
+  )
+}
+
+_file_chunks(file: File, output: Output) -> Result(Nil, String) {
+  match _Files.read(file)? {
+    None -> Ok(Nil)
+    Some(bytes) -> {
+      let _ = output.send(bytes)?
+      _file_chunks(file, output)
+    }
+  }
+}
+
+/// One server-sent event. The wire fields remain explicit; data may contain
+/// lines, while id and event name may not inject a new field or event.
+class Event(
+  data: String,
+  id: Option(String),
+  event: Option(String),
+  retry: Option(Int)
+)
+
+/// An event carrying only data. Build an `Event` for an id, a name or a
+/// retry delay.
+///
+/// ```pooka
+/// let plain = body.event("ping")
+/// let named = body.Event("ping", Some("42"), Some("heartbeat"), None)
+/// ```
+event(data: String) -> Event {
+  Event(data, None, None, None)
+}
+
+/// Encode the WHATWG event-stream format, normalising CRLF and CR in data.
+///
+/// ```pooka
+/// let assert Ok(bytes) = body.encode_event(body.event("hello"))
+/// assert bytes == <<"data: hello\n\n":utf8>>
+/// ```
+encode_event(event: Event) -> Result(BitArray, String) {
+  let id = _event_field("id", event.id)?
+  let name = _event_field("event", event.event)?
+  let retry = match event.retry {
+    None -> Ok("")
+    Some(value) if value >= 0 -> Ok(
+      "retry: " + pooka_int.to_string(value) + "\n"
+    )
+    _ -> Error("event retry cannot be negative")
+  }?
+  let raw = <<event.data:utf8>>
+  match _Text.line_break(raw) {
+    // One line of data, the usual event: one copy.
+    False -> Ok(
+      <<(id + name + retry + "data: "):utf8, raw:bits, "\n\n":utf8>>
+    )
+    True -> {
+      let data = pooka_string.replace(
+        pooka_string.replace(event.data, "\r\n", "\n"),
+        "\r",
+        "\n"
+      )
+      let lines = pooka_list.map(pooka_string.split(data, "\n"), fn(line) {
+        "data: " + line + "\n"
+      })
+      Ok(<<(id + name + retry + pooka_string.join(lines, "") + "\n"):utf8>>)
+    }
+  }
+}
+
+external _Text from erlang "whiplash_text" {
+  line_break(bytes: BitArray) -> Bool
+}
+
+_event_field(name: String, value: Option(String)) -> Result(String, String) {
+  match value {
+    None -> Ok("")
+    Some(value) -> match pooka_string.contains(value, "\r") || pooka_string.contains(
+      value,
+      "\n"
+    ) || pooka_string.contains(value, "\u{0}") {
+      True -> Error("event field contains a newline or NUL")
+      False -> Ok(name + ": " + value + "\n")
+    }
+  }
+}
+
+/// A comment keeps an idle event stream alive without dispatching an event.
+comment(text: String) -> BitArray {
+  let text = pooka_string.replace(
+    pooka_string.replace(text, "\r\n", "\n"),
+    "\r",
+    "\n"
+  )
+  let lines = pooka_list.map(pooka_string.split(text, "\n"), fn(line) {
+    ": " + line + "\n"
+  })
+  <<(pooka_string.join(lines, "") + "\n"):utf8>>
+}
+
+/// Ordinary HTTP streaming carries SSE over HTTP/1 or HTTP/2. For a live
+/// source, construct Stream with these fields and call output.send/event.
+event_headers() -> List(#(String, String)) {
+  [#("content-type", "text/event-stream"), #("cache-control", "no-cache")]
+}
+
+/// A finished list of events as an event stream, for when they are all known
+/// up front. For a live source, build a `Stream` with `event_headers()` and
+/// write with `output.event`.
+events(events: List(Event)) -> Stream {
+  Stream(200, event_headers(), fn(output) { _events(events, output) })
+}
+
+_events(events: List(Event), output: Output) -> Result(Nil, String) {
+  match events {
+    [] -> Ok(Nil)
+    [event, ..rest] -> {
+      let bytes = encode_event(event)?
+      let _ = output.send(bytes)?
+      _events(rest, output)
+    }
+  }
+}
+
+/// A request body read as it arrives, for routes added with
+/// `Application.with_uploads`. `read` waits up to `timeout` milliseconds for
+/// the next piece and returns None once the body has ended.
+class Reader(next: fn(Int) -> Result(Option(BitArray), String)) {
+  read(timeout: Int) -> Result(Option(BitArray), String) {
+    next(timeout)
+  }
+
+  /// The rest of the body as one binary, refused beyond `limit` bytes.
+  all(limit: Int, timeout: Int) -> Result(BitArray, String) {
+    _all(next, limit, timeout, [], 0)
+  }
+}
+
+_all(
+  next: fn(Int) -> Result(Option(BitArray), String),
+  limit: Int,
+  timeout: Int,
+  acc: List(BitArray),
+  size: Int
+) -> Result(BitArray, String) {
+  match next(timeout)? {
+    None -> Ok(bit_array.concat(pooka_list.reverse(acc)))
+    Some(piece) -> {
+      let size = size + bit_array.byte_size(piece)
+      match size > limit {
+        True -> Error("request body exceeds the limit")
+        False -> _all(next, limit, timeout, [piece, ..acc], size)
+      }
+    }
+  }
+}

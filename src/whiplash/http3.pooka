@@ -1,0 +1,1337 @@
+//// HTTP/3, HTTP over QUIC streams (RFC 9114).
+////
+//// QUIC already multiplexes and flow-controls, so HTTP/3 is mostly frames
+//// on streams: one request per bidirectional stream, and three
+//// unidirectional streams each way for control, the QPACK encoder and the
+//// QPACK decoder. `Connection` follows them all, given the bytes QUIC
+//// delivers on each stream; it never sees a packet.
+////
+//// Extended CONNECT for WebSockets over HTTP/3 is RFC 9220.
+
+// SPDX-License-Identifier: Apache-2.0
+
+module http3
+
+import pooka/dict.{Dict}
+import whiplash/hpack.{Field}
+import whiplash/qpack
+import whiplash/quic
+import pooka/list
+import pooka/int
+import pooka/bit_array
+import whiplash/hpack/fields as field_rules
+
+/// The error codes of RFC 9114 section 8.1.
+enum ErrorCode {
+  NoError,
+  GeneralProtocolError,
+  InternalError,
+  StreamCreationError,
+  ClosedCriticalStream,
+  FrameUnexpected,
+  FrameError,
+  ExcessiveLoad,
+  IdError,
+  SettingsError,
+  MissingSettings,
+  RequestRejected,
+  RequestCancelled,
+  RequestIncomplete,
+  MessageError,
+  ConnectError,
+  VersionFallback,
+  QpackDecompressionFailed,
+  QpackEncoderStreamError,
+  QpackDecoderStreamError
+}
+
+/// An error code's number on the wire, from 0x100.
+error_code(code: ErrorCode) -> Int {
+  match code {
+    ErrorCode.NoError -> 256
+    ErrorCode.GeneralProtocolError -> 257
+    ErrorCode.InternalError -> 258
+    ErrorCode.StreamCreationError -> 259
+    ErrorCode.ClosedCriticalStream -> 260
+    ErrorCode.FrameUnexpected -> 261
+    ErrorCode.FrameError -> 262
+    ErrorCode.ExcessiveLoad -> 263
+    ErrorCode.IdError -> 264
+    ErrorCode.SettingsError -> 265
+    ErrorCode.MissingSettings -> 266
+    ErrorCode.RequestRejected -> 267
+    ErrorCode.RequestCancelled -> 268
+    ErrorCode.RequestIncomplete -> 269
+    ErrorCode.MessageError -> 270
+    ErrorCode.ConnectError -> 271
+    ErrorCode.VersionFallback -> 272
+    ErrorCode.QpackDecompressionFailed -> 0x200
+    ErrorCode.QpackEncoderStreamError -> 0x201
+    ErrorCode.QpackDecoderStreamError -> 0x202
+  }
+}
+
+/// One frame (section 7.2).
+class Frame {}
+
+class Data(data: BitArray) is Frame
+
+class Headers(section: BitArray) is Frame
+
+class CancelPush(push: Int) is Frame
+
+class Settings(settings: List(#(Int, Int))) is Frame
+
+class PushPromise(push: Int, section: BitArray) is Frame
+
+class Goaway(id: Int) is Frame
+
+class MaxPushId(push: Int) is Frame
+
+/// A frame of a type this end does not know, including the reserved
+/// "grease" types 0x1f * N + 0x21, which must be ignored.
+class Unknown(kind: Int, payload: BitArray) is Frame
+
+/// A connection or stream error.
+class Http3Error(code: ErrorCode, message: String)
+
+/// The types of unidirectional streams (section 6.2).
+enum StreamType {
+  Control,
+  Push,
+  QpackEncoder,
+  QpackDecoder
+}
+
+/// One frame from the front of the bytes, and the rest. `Ok(None)` when it
+/// has not fully arrived.
+decode_frame(bytes: BitArray) -> Result(Option(#(Frame, BitArray)), Http3Error) {
+  match _varint(bytes) {
+    None -> Ok(None)
+    Some(#(kind, rest)) -> match _varint(rest) {
+      None -> Ok(None)
+      Some(#(length, rest)) -> match rest {
+        <<payload:size(length)-bytes, tail:bytes>> -> Ok(
+          Some(#(_frame(kind, payload)?, tail))
+        )
+        _ -> Ok(None)
+      }
+    }
+  }
+}
+
+encode_frame(frame: Frame) -> BitArray {
+  let #(kind, payload) = match frame {
+    Data(bytes) -> #(0, bytes)
+    Headers(section) -> #(1, section)
+    CancelPush(push) -> #(3, quic.encode_varint(push))
+    Settings(settings) -> #(4, bit_array.concat(list.map(settings, fn(pair) {
+      let #(id, value) = pair
+      <<quic.encode_varint(id):bits, quic.encode_varint(value):bits>>
+    })))
+    PushPromise(push, section) -> #(
+      5,
+      <<quic.encode_varint(push):bits, section:bits>>
+    )
+    Goaway(id) -> #(7, quic.encode_varint(id))
+    MaxPushId(push) -> #(13, quic.encode_varint(push))
+    Unknown(kind, payload) -> #(kind, payload)
+  }
+  <<quic.encode_varint(kind):bits, quic.encode_varint(
+    bit_array.byte_size(payload)
+    ): bits, payload: bits>>
+}
+
+/// What a server announces: a 4 KiB QPACK dynamic table for the client's
+/// encoder, up to 16 request streams blocked on it, and extended CONNECT
+/// (RFC 9220).
+server_settings() -> List(#(Int, Int)) {
+  [#(0x01, _table_capacity()), #(0x07, _blocked_streams()), #(0x08, 1)]
+}
+
+_table_capacity() -> Int {
+  4096
+}
+
+_blocked_streams() -> Int {
+  16
+}
+
+/// The server's QPACK decoder stream: the second unidirectional stream it
+/// opens, after the control stream (3).
+decoder_stream() -> Int {
+  7
+}
+
+/// Bytes for the server's QPACK decoder stream (RFC 9204 section 4.4): the
+/// stream type the first time, then Section Acknowledgements, Stream
+/// Cancellations and Insert Count Increments as field sections are decoded
+/// and insertions arrive. Send them on `decoder_stream()`; empty when there
+/// is nothing new.
+///
+/// ```pooka
+/// let #(bytes, h3) = http3.decoder_output(h3)
+/// let c = quic.send(c, http3.decoder_stream(), bytes, False)
+/// ```
+decoder_output(connection: Connection) -> #(BitArray, Connection) {
+  let q = connection.qpack
+  #(
+    q.output,
+    _with_qpack(
+      connection,
+      _Qpack(q.blocked, q.acknowledged, <<>>, q.encoder, q.encoder_output)
+    )
+  )
+}
+
+/// The client abandoned a request stream: forget it, and if its HEADERS
+/// were waiting for insertions, tell the client's encoder (Stream
+/// Cancellation) so it stops counting on them.
+cancel(connection: Connection, stream: Int) -> Connection {
+  let q = connection.qpack
+  match q.blocked.has_key(stream) {
+    False -> connection
+    True -> _with_qpack(
+      _retire(connection, stream),
+      _Qpack(
+        q.blocked.delete(stream),
+        q.acknowledged,
+        <<q.output:bits, qpack.encode_acknowledgement(
+          qpack.StreamCancellation(stream)
+          ): bits>>,
+        q.encoder,
+        q.encoder_output
+      )
+    )
+  }
+}
+
+_with_qpack(connection: Connection, q: _Qpack) -> Connection {
+  Connection(
+    connection.decoder,
+    connection.peer_settings,
+    connection.control_stream,
+    connection.streams,
+    connection.encoder_stream,
+    connection.decoder_stream,
+    connection.peer_goaway,
+    connection.closed,
+    connection.last_request,
+    connection.going_away,
+    connection.max_push,
+    q
+  )
+}
+
+// Acknowledge what the decoder has: decoded sections with a nonzero
+// Required Insert Count, and insertions the encoder does not yet know
+// arrived. Insertions are acknowledged as soon as they arrive, so a section
+// never references one the encoder does not already count as received.
+_acknowledge(
+  connection: Connection,
+  acknowledgements: List(qpack.Acknowledgement)
+) -> Connection {
+  let q = connection.qpack
+  let bytes = bit_array.concat(
+    list.map(acknowledgements, qpack.encode_acknowledgement)
+  )
+  let known = q.acknowledged
+  let fresh = connection.decoder.insert_count - known
+  let #(bytes, known) = match fresh > 0 {
+    True -> #(
+      <<bytes:bits, qpack.encode_acknowledgement(
+        qpack.InsertCountIncrement(fresh)
+        ): bits>>,
+      known + fresh
+    )
+    False -> #(bytes, known)
+  }
+  _with_qpack(
+    connection,
+    _Qpack(
+      q.blocked,
+      known,
+      <<q.output:bits, bytes:bits>>,
+      q.encoder,
+      q.encoder_output
+    )
+  )
+}
+
+/// What happened, as the server sees it.
+class Event {}
+
+class Request(stream: Int, fields: List(Field), end_stream: Bool) is Event
+
+class Body(stream: Int, data: BitArray, end_stream: Bool) is Event
+
+class PeerSettings(settings: List(#(Int, Int))) is Event
+
+class PeerGoaway(id: Int) is Event
+
+class RequestTrailers(stream: Int, fields: List(Field)) is Event
+
+/// FIN arriving separately, or following trailers/ignored extension frames.
+class StreamEnd(stream: Int) is Event
+
+// kind -1 waits for a unidirectional type, -2 discards an extension stream,
+// 0 is control, 2/3 are QPACK, and 10 is a request. Request phase is 0 before
+// HEADERS, 1 in the body, 2 after trailers. Buffers have a finite receive cap.
+// On a request stream `left` counts payload octets of a frame still to come
+// that are passed on as they arrive (DATA), or dropped (unknown frames, as a
+// negative count), rather than buffered whole.
+class _Stream(
+  kind: Int,
+  phase: Int,
+  buffer: BitArray,
+  expected: Int,
+  received: Int,
+  left: Int
+)
+
+/// One server-side HTTP/3 connection, above QUIC.
+class Connection(
+  decoder: qpack.Decoder,
+  peer_settings: Option(List(#(Int, Int))),
+  control_stream: Option(Int),
+  streams: Dict(Int, _Stream),
+  encoder_stream: Option(Int),
+  decoder_stream: Option(Int),
+  peer_goaway: Option(Int),
+  closed: List(Int),
+  last_request: Int,
+  going_away: Bool,
+  max_push: Int,
+  qpack: _Qpack
+)
+
+// The QPACK decoder's bookkeeping beyond its table: request streams whose
+// HEADERS wait for insertions (with whether their FIN has come), the insert
+// count the peer's encoder knows was received, and bytes for this end's
+// decoder stream not yet taken by `decoder_output`. Then this end's encoder,
+// and bytes for its encoder stream not yet taken by `encoder_output`.
+class _Qpack(
+  blocked: Dict(Int, Bool),
+  acknowledged: Int,
+  output: BitArray,
+  encoder: qpack.Encoder,
+  encoder_output: BitArray
+)
+
+/// A connection, and the bytes for the server's control stream: its type,
+/// then SETTINGS.
+server() -> #(Connection, BitArray) {
+  #(
+    Connection(
+      qpack.decoder(_table_capacity(), _blocked_streams()),
+      None,
+      None,
+      dict.empty(),
+      None,
+      None,
+      None,
+      [],
+      -1,
+      False,
+      -1,
+      _Qpack(dict.empty(), 0, <<3>>, qpack.encoder(), <<>>)
+    ),
+    <<0, encode_frame(Settings(server_settings())):bits>>
+  )
+}
+
+/// Bytes QUIC delivered on a stream, with whether the stream ended.
+receive(connection: Connection, stream: Int, bytes: BitArray, fin: Bool) -> Result(
+  #(List(Event), Connection),
+  Http3Error
+) {
+  let _ = _require(
+    stream >= 0 && stream <= 4611686018427387903 && stream % 2 == 0,
+    ErrorCode.StreamCreationError,
+    "invalid client stream ID"
+  )?
+  let _ = _require(
+    !list.contains(connection.closed, stream),
+    ErrorCode.MessageError,
+    "data after stream FIN"
+  )?
+  let _ = _require(
+    bit_array.bit_size(bytes) % 8 == 0,
+    ErrorCode.FrameError,
+    "HTTP/3 input must contain whole bytes"
+  )?
+  let state = connection.streams.get_or(stream, _Stream(
+    match stream % 4 {
+      0 -> 10
+      _ -> -1
+    },
+    0,
+    <<>>,
+    -1,
+    0,
+    0
+  ))
+  let _ = _require(
+    connection.streams.has_key(stream) || connection.streams.size() < 128,
+    ErrorCode.ExcessiveLoad,
+    "too many active HTTP/3 streams"
+  )?
+  let buffer = <<state.buffer:bits, bytes:bits>>
+  _receive(
+    connection,
+    stream,
+    _Stream(
+      state.kind,
+      state.phase,
+      buffer,
+      state.expected,
+      state.received,
+      state.left
+    ),
+    fin
+  )
+}
+
+/// A response's HEADERS frame, encoded with QPACK's static table.
+respond(status: Int, headers: List(Field)) -> BitArray {
+  let assert True = status >= 100 && status <= 599 && status != 101
+  encode_frame(
+    Headers(
+      qpack.encode_static([Field(":status", _status(status), False), ..headers])
+    )
+  )
+}
+
+/// A response's HEADERS frame on `stream`, encoded with QPACK's dynamic
+/// table where the client allows one: fields it has acknowledged go as one
+/// indexed line, and fields worth repeating are inserted for later responses
+/// (see `encoder_output`).
+///
+/// ```pooka
+/// let #(head, h3) = http3.respond_on(h3, stream, 200, headers)
+/// ```
+respond_on(
+  connection: Connection,
+  stream: Int,
+  status: Int,
+  headers: List(Field)
+) -> #(BitArray, Connection) {
+  let assert True = status >= 100 && status <= 599 && status != 101
+  let q = connection.qpack
+  let #(section, instructions, encoder) = qpack.encode_section(
+    q.encoder,
+    stream,
+    [Field(":status", _status(status), False), ..headers]
+  )
+  #(
+    encode_frame(Headers(section)),
+    _with_qpack(
+      connection,
+      _Qpack(
+        q.blocked,
+        q.acknowledged,
+        q.output,
+        encoder,
+        <<q.encoder_output:bits, instructions:bits>>
+      )
+    )
+  )
+}
+
+/// The server's QPACK encoder stream: the third unidirectional stream it
+/// opens, after the control (3) and decoder (7) streams.
+encoder_stream() -> Int {
+  11
+}
+
+/// Bytes for the server's QPACK encoder stream (RFC 9204 section 4.3): its
+/// type and the table capacity once the client's SETTINGS allow a table, then
+/// insertions. Send them on `encoder_stream()` before the responses that
+/// follow; empty when there is nothing new.
+encoder_output(connection: Connection) -> #(BitArray, Connection) {
+  let q = connection.qpack
+  #(
+    q.encoder_output,
+    _with_qpack(
+      connection,
+      _Qpack(q.blocked, q.acknowledged, q.output, q.encoder, <<>>)
+    )
+  )
+}
+
+/// A DATA frame.
+data(bytes: BitArray) -> BitArray {
+  encode_frame(Data(bytes))
+}
+
+_status(status: Int) -> String {
+  int.to_string(status)
+}
+
+_require(condition: Bool, code: ErrorCode, message: String) -> Result(
+  Nil,
+  Http3Error
+) {
+  match condition {
+    True -> Ok(Nil)
+    False -> Error(Http3Error(code, message))
+  }
+}
+
+_varint(bytes: BitArray) -> Option(#(Int, BitArray)) {
+  match quic.decode_varint(bytes) {
+    Ok(value) -> Some(value)
+    Error(_) -> None
+  }
+}
+
+_id(bytes: BitArray) -> Result(Int, Http3Error) {
+  match _varint(bytes) {
+    Some(#(id, <<>>)) -> Ok(id)
+    _ -> Error(
+      Http3Error(ErrorCode.FrameError, "frame needs exactly one identifier")
+    )
+  }
+}
+
+_frame(kind: Int, bytes: BitArray) -> Result(Frame, Http3Error) {
+  match kind {
+    0 -> Ok(Data(bytes))
+    1 -> Ok(Headers(bytes))
+    3 -> Ok(CancelPush(_id(bytes)?))
+    4 -> Ok(Settings(_settings(bytes, [])?))
+    5 -> match _varint(bytes) {
+      Some(#(id, rest)) -> Ok(PushPromise(id, rest))
+      _ -> Error(Http3Error(ErrorCode.FrameError, "truncated push identifier"))
+    }
+    7 -> Ok(Goaway(_id(bytes)?))
+    13 -> Ok(MaxPushId(_id(bytes)?))
+    _ -> Ok(Unknown(kind, bytes))
+  }
+}
+
+_settings(bytes: BitArray, acc: List(#(Int, Int))) -> Result(
+  List(#(Int, Int)),
+  Http3Error
+) {
+  match bytes {
+    <<>> -> Ok(list.reverse(acc))
+    _ -> match _varint(bytes) {
+      None -> Error(
+        Http3Error(ErrorCode.FrameError, "truncated SETTINGS identifier")
+      )
+      Some(#(id, rest)) -> match _varint(rest) {
+        None -> Error(
+          Http3Error(ErrorCode.FrameError, "truncated SETTINGS value")
+        )
+        Some(#(value, rest)) -> {
+          let _ = _require(
+            !list.any(acc, fn(pair) { pair.0 == id }),
+            ErrorCode.SettingsError,
+            "duplicate SETTINGS identifier"
+          )?
+          let _ = _require(
+            !(id >= 2 && id <= 5) && ((id != 8 && id != 0x33) || value <= 1),
+            ErrorCode.SettingsError,
+            "invalid HTTP/3 setting"
+          )?
+          _settings(rest, [#(id, value), ..acc])
+        }
+      }
+    }
+  }
+}
+
+_put(connection: Connection, stream: Int, state: _Stream) -> Connection {
+  Connection(
+    connection.decoder,
+    connection.peer_settings,
+    connection.control_stream,
+    connection.streams.insert(stream, state),
+    connection.encoder_stream,
+    connection.decoder_stream,
+    connection.peer_goaway,
+    connection.closed,
+    connection.last_request,
+    connection.going_away,
+    connection.max_push,
+    connection.qpack
+  )
+}
+
+_retire(connection: Connection, stream: Int) -> Connection {
+  Connection(
+    connection.decoder,
+    connection.peer_settings,
+    connection.control_stream,
+    connection.streams.delete(stream),
+    connection.encoder_stream,
+    connection.decoder_stream,
+    connection.peer_goaway,
+    list.take([stream, ..connection.closed], 256),
+    connection.last_request,
+    connection.going_away,
+    connection.max_push,
+    connection.qpack
+  )
+}
+
+_receive(connection: Connection, stream: Int, state: _Stream, fin: Bool) -> Result(
+  #(List(Event), Connection),
+  Http3Error
+) {
+  match state.kind {
+    -1 -> match _varint(state.buffer) {
+      None -> match fin {
+        True -> Ok(#([], _retire(connection, stream)))
+        False -> Ok(#([], _put(connection, stream, state)))
+      }
+      Some(#(kind, rest)) -> {
+        let _ = _require(
+          kind != 1,
+          ErrorCode.StreamCreationError,
+          "client opened a push stream"
+        )?
+        let _ = _require(
+          (kind != 0 || connection.control_stream == None) && (
+            kind != 2 || connection.encoder_stream == None
+          ) && (kind != 3 || connection.decoder_stream == None),
+          ErrorCode.StreamCreationError,
+          "duplicate critical stream"
+        )?
+        let connection = Connection(
+          connection.decoder,
+          connection.peer_settings,
+          match kind {
+            0 -> Some(stream)
+            _ -> connection.control_stream
+          },
+          connection.streams,
+          match kind {
+            2 -> Some(stream)
+            _ -> connection.encoder_stream
+          },
+          match kind {
+            3 -> Some(stream)
+            _ -> connection.decoder_stream
+          },
+          connection.peer_goaway,
+          connection.closed,
+          connection.last_request,
+          connection.going_away,
+          connection.max_push,
+          connection.qpack
+        )
+        let kind = match kind {
+          0 -> 0
+          2 -> 2
+          3 -> 3
+          _ -> -2
+        }
+        _receive(connection, stream, _Stream(kind, 0, rest, -1, 0, 0), fin)
+      }
+    }
+    -2 -> Ok(#([], match fin {
+      True -> _retire(connection, stream)
+      False -> _put(connection, stream, _Stream(-2, 0, <<>>, -1, 0, 0))
+    }))
+    2 -> {
+      let #(decoder, rest) = match qpack.receive_instructions(
+        connection.decoder,
+        state.buffer
+      ) {
+        Ok(value) -> Ok(value)
+        Error(problem) -> Error(
+          Http3Error(ErrorCode.QpackEncoderStreamError, problem.message)
+        )
+      }?
+      let _ = _require(
+        !fin,
+        ErrorCode.ClosedCriticalStream,
+        "QPACK encoder stream closed"
+      )?
+      let grown = decoder.insert_count > connection.decoder.insert_count
+      let connection = Connection(
+        decoder,
+        connection.peer_settings,
+        connection.control_stream,
+        connection.streams,
+        connection.encoder_stream,
+        connection.decoder_stream,
+        connection.peer_goaway,
+        connection.closed,
+        connection.last_request,
+        connection.going_away,
+        connection.max_push,
+        connection.qpack
+      )
+      let connection = _put(connection, stream, _Stream(2, 0, rest, -1, 0, 0))
+      match grown {
+        False -> Ok(#([], connection))
+        True -> _unblock(
+          _acknowledge(connection, []),
+          list.sort_by(connection.qpack.blocked.keys(), int.compare),
+          []
+        )
+      }
+    }
+    3 -> {
+      let #(acks, rest) = match qpack.decode_acknowledgements(state.buffer) {
+        Ok(value) -> Ok(value)
+        Error(problem) -> Error(
+          Http3Error(ErrorCode.QpackDecoderStreamError, problem.message)
+        )
+      }?
+      let q = connection.qpack
+      let encoder = match qpack.acknowledge(q.encoder, acks) {
+        Ok(encoder) -> Ok(encoder)
+        Error(problem) -> Error(
+          Http3Error(ErrorCode.QpackDecoderStreamError, problem.message)
+        )
+      }?
+      let connection = _with_qpack(
+        connection,
+        _Qpack(q.blocked, q.acknowledged, q.output, encoder, q.encoder_output)
+      )
+      let _ = _require(
+        !fin,
+        ErrorCode.ClosedCriticalStream,
+        "QPACK decoder stream closed"
+      )?
+      Ok(#([], _put(connection, stream, _Stream(3, 0, rest, -1, 0, 0))))
+    }
+    _ -> _frames(connection, stream, state, fin, [])
+  }
+}
+
+_frames(
+  connection: Connection,
+  stream: Int,
+  state: _Stream,
+  fin: Bool,
+  events: List(Event)
+) -> Result(#(List(Event), Connection), Http3Error) {
+  // Judge a frame by its header only at a frame's start, not inside a
+  // payload being passed on or dropped.
+  let inside = state.left != 0 || (state.kind == 0 && state.received > 0)
+  let _ = match inside {
+    True -> Ok(Nil)
+    False -> _check_header(state.kind, state.buffer)
+  }?
+  match _skipping(state) {
+    Some(state) -> _frames(connection, stream, state, fin, events)
+    None -> match _passing(stream, state)? {
+      Some(#(state, event)) -> _frames(
+        connection,
+        stream,
+        state,
+        fin,
+        match event {
+          Some(event) -> [event, ..events]
+          None -> events
+        }
+      )
+      None -> _decoded(connection, stream, state, fin, events)
+    }
+  }
+}
+
+// On a request stream, a DATA frame's payload is passed on as it arrives and
+// an unknown frame's is dropped as it arrives: neither is buffered whole, so
+// a body of any size goes through in pieces. Returns the stream after the
+// piece and the Body event for it, or None when no frame is under way and
+// none begins that is not already whole.
+_passing(stream: Int, state: _Stream) -> Result(
+  Option(#(_Stream, Option(Event))),
+  Http3Error
+) {
+  let size = bit_array.byte_size(state.buffer)
+  match state.kind {
+    10 -> match state.left {
+      0 -> match _varint(state.buffer) {
+        Some(#(frame, rest)) -> match _varint(rest) {
+          Some(#(length, payload)) if length > bit_array.byte_size(payload) -> match frame {
+            0 -> {
+              let _ = _require(
+                state.phase == 1,
+                ErrorCode.FrameUnexpected,
+                "DATA outside a request body"
+              )?
+              let _ = _require(
+                state.expected < 0 || state.received + length <= state.expected,
+                ErrorCode.MessageError,
+                "DATA exceeds Content-Length"
+              )?
+              Ok(
+                Some(
+                  #(
+                    _Stream(
+                      10,
+                      state.phase,
+                      payload,
+                      state.expected,
+                      state.received,
+                      length
+                    ),
+                    None
+                  )
+                )
+              )
+            }
+            _ -> match _known(frame) {
+              True -> Ok(None)
+              False -> Ok(
+                Some(
+                  #(
+                    _Stream(
+                      10,
+                      state.phase,
+                      payload,
+                      state.expected,
+                      state.received,
+                      0 - length
+                    ),
+                    None
+                  )
+                )
+              )
+            }
+          }
+          _ -> Ok(None)
+        }
+        None -> Ok(None)
+      }
+      left if size == 0 -> {
+        let _ = left
+        Ok(None)
+      }
+      left if left > 0 -> {
+        let take = int.min(size, left)
+        let assert <<piece:bytes-size(take), rest:bytes>> = state.buffer
+        Ok(
+          Some(
+            #(
+              _Stream(
+                10,
+                state.phase,
+                rest,
+                state.expected,
+                state.received + take,
+                left - take
+              ),
+              Some(Body(stream, piece, False))
+            )
+          )
+        )
+      }
+      left -> {
+        let drop = int.min(size, 0 - left)
+        let assert <<_:bytes-size(drop), rest:bytes>> = state.buffer
+        Ok(
+          Some(
+            #(
+              _Stream(
+                10,
+                state.phase,
+                rest,
+                state.expected,
+                state.received,
+                left + drop
+              ),
+              None
+            )
+          )
+        )
+      }
+    }
+    _ -> Ok(None)
+  }
+}
+
+// An unknown frame on the control stream is ignored however long it is
+// (RFC 9114 section 7.2.8): its payload is dropped as it arrives, never
+// buffered. On the control stream `received` counts payload octets still to
+// drop. Returns the stream after dropping, or None when nothing is skipped.
+_skipping(state: _Stream) -> Option(_Stream) {
+  match state.kind {
+    0 -> match state.received > 0 {
+      True -> {
+        let size = bit_array.byte_size(state.buffer)
+        match size {
+          0 -> None
+          _ -> {
+            let drop = int.min(size, state.received)
+            let assert <<_:bytes-size(drop), rest:bytes>> = state.buffer
+            Some(
+              _Stream(
+                0,
+                state.phase,
+                rest,
+                state.expected,
+                state.received - drop,
+                0
+              )
+            )
+          }
+        }
+      }
+      False -> match _varint(state.buffer) {
+        Some(#(frame, rest)) -> match _known(frame) {
+          True -> None
+          False -> match _varint(rest) {
+            Some(#(length, payload)) if length > bit_array.byte_size(payload) -> Some(
+              _Stream(0, state.phase, payload, state.expected, length, 0)
+            )
+            _ -> None
+          }
+        }
+        None -> None
+      }
+    }
+    _ -> None
+  }
+}
+
+_known(frame: Int) -> Bool {
+  list.contains([0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 13], frame)
+}
+
+_decoded(
+  connection: Connection,
+  stream: Int,
+  state: _Stream,
+  fin: Bool,
+  events: List(Event)
+) -> Result(#(List(Event), Connection), Http3Error) {
+  match decode_frame(state.buffer)? {
+    None -> {
+      let _ = _require(
+        !fin || state.kind != 0,
+        ErrorCode.ClosedCriticalStream,
+        "control stream closed"
+      )?
+      let _ = _require(
+        !fin || (state.buffer == <<>> && state.left == 0),
+        ErrorCode.FrameError,
+        "stream ends inside an HTTP/3 frame"
+      )?
+      // What stays buffered is an incomplete frame header or a frame
+      // that must be whole (HEADERS, control frames): bounded.
+      let _ = _require(
+        bit_array.byte_size(state.buffer) <= 1048576,
+        ErrorCode.ExcessiveLoad,
+        "HTTP/3 buffered frame exceeds 1 MiB"
+      )?
+      match fin {
+        False -> Ok(#(list.reverse(events), _put(connection, stream, state)))
+        True -> {
+          let _ = _require(
+            state.phase != 0,
+            ErrorCode.RequestIncomplete,
+            "request ends before HEADERS"
+          )?
+          let _ = _require(
+            state.expected < 0 || state.expected == state.received,
+            ErrorCode.MessageError,
+            "Content-Length does not match DATA"
+          )?
+          let events = _ended(events, stream)
+          Ok(#(list.reverse(events), _retire(connection, stream)))
+        }
+      }
+    }
+    Some(#(frame, rest)) -> {
+      let next = _Stream(
+        state.kind,
+        state.phase,
+        rest,
+        state.expected,
+        state.received,
+        0
+      )
+      match state.kind {
+        0 -> {
+          let #(event, connection, phase) = _control(
+            connection,
+            state.phase,
+            frame
+          )?
+          let events = match event {
+            None -> events
+            Some(event) -> [event, ..events]
+          }
+          _frames(
+            connection,
+            stream,
+            _Stream(0, phase, rest, -1, 0, 0),
+            fin,
+            events
+          )
+        }
+        _ -> match _request_frame(connection, stream, next, frame)? {
+          #(_, _, None) -> _block(connection, stream, state, fin, events)
+          #(event, next, Some(acknowledgements)) -> {
+            let connection = match acknowledgements {
+              [] -> connection
+              _ -> _acknowledge(connection, acknowledgements)
+            }
+            let events = match event {
+              None -> events
+              Some(event) -> [event, ..events]
+            }
+            _frames(connection, stream, next, fin, events)
+          }
+        }
+      }
+    }
+  }
+}
+
+_control(connection: Connection, phase: Int, frame: Frame) -> Result(
+  #(Option(Event), Connection, Int),
+  Http3Error
+) {
+  let _ = _require(
+    phase != 0 || match frame {
+      Settings(_) -> True
+      _ -> False
+    },
+    ErrorCode.MissingSettings,
+    "control stream must start with SETTINGS"
+  )?
+  match frame {
+    Settings(settings) -> {
+      let _ = _require(
+        phase == 0,
+        ErrorCode.FrameUnexpected,
+        "duplicate SETTINGS frame"
+      )?
+      let connection = Connection(
+        connection.decoder,
+        Some(settings),
+        connection.control_stream,
+        connection.streams,
+        connection.encoder_stream,
+        connection.decoder_stream,
+        connection.peer_goaway,
+        connection.closed,
+        connection.last_request,
+        connection.going_away,
+        connection.max_push,
+        connection.qpack
+      )
+      // The client's table capacity opens this end's encoder stream.
+      let q = connection.qpack
+      let connection = match list.key_find(settings, 0x01) {
+        Some(maximum) if maximum > 0 -> {
+          let #(encoder, instruction) = qpack.use_capacity(q.encoder, maximum)
+          _with_qpack(
+            connection,
+            _Qpack(
+              q.blocked,
+              q.acknowledged,
+              q.output,
+              encoder,
+              <<q.encoder_output:bits, 2, instruction:bits>>
+            )
+          )
+        }
+        _ -> connection
+      }
+      Ok(#(Some(PeerSettings(settings)), connection, 1))
+    }
+    Goaway(id) -> {
+      let _ = _require(
+        match connection.peer_goaway {
+          None -> True
+          Some(previous) -> id <= previous
+        },
+        ErrorCode.IdError,
+        "GOAWAY identifier increased"
+      )?
+      let connection = Connection(
+        connection.decoder,
+        connection.peer_settings,
+        connection.control_stream,
+        connection.streams,
+        connection.encoder_stream,
+        connection.decoder_stream,
+        Some(id),
+        connection.closed,
+        connection.last_request,
+        True,
+        connection.max_push,
+        connection.qpack
+      )
+      Ok(#(Some(PeerGoaway(id)), connection, phase))
+    }
+    MaxPushId(push) -> {
+      let _ = _require(
+        push >= connection.max_push,
+        ErrorCode.IdError,
+        "MAX_PUSH_ID went down"
+      )?
+      Ok(
+        #(
+          None,
+          Connection(
+            connection.decoder,
+            connection.peer_settings,
+            connection.control_stream,
+            connection.streams,
+            connection.encoder_stream,
+            connection.decoder_stream,
+            connection.peer_goaway,
+            connection.closed,
+            connection.last_request,
+            connection.going_away,
+            push,
+            connection.qpack
+          ),
+          phase
+        )
+      )
+    }
+    CancelPush(_) -> Error(
+      Http3Error(ErrorCode.IdError, "unknown push identifier")
+    )
+    Unknown(kind, _) if kind != 2 && kind != 6 && kind != 8 && kind != 9 -> Ok(
+      #(None, connection, phase)
+    )
+    _ -> Error(
+      Http3Error(
+        ErrorCode.FrameUnexpected,
+        "frame is not permitted on the control stream"
+      )
+    )
+  }
+}
+
+// A HEADERS frame whose section waits for insertions stays at the front of
+// the stream's buffer, and the stream waits (RFC 9204 section 2.1.2), up to
+// the 16 streams the settings allow.
+_block(
+  connection: Connection,
+  stream: Int,
+  state: _Stream,
+  fin: Bool,
+  events: List(Event)
+) -> Result(#(List(Event), Connection), Http3Error) {
+  let q = connection.qpack
+  let _ = _require(
+    q.blocked.has_key(stream) || q.blocked.size() < _blocked_streams(),
+    ErrorCode.QpackDecompressionFailed,
+    "more blocked streams than SETTINGS_QPACK_BLOCKED_STREAMS"
+  )?
+  Ok(
+    #(
+      list.reverse(events),
+      _with_qpack(
+        _put(connection, stream, state),
+        _Qpack(
+          q.blocked.insert(stream, fin),
+          q.acknowledged,
+          q.output,
+          q.encoder,
+          q.encoder_output
+        )
+      )
+    )
+  )
+}
+
+// Insertions arrived: run the blocked streams again, oldest first.
+_unblock(connection: Connection, streams: List(Int), events: List(Event)) -> Result(
+  #(List(Event), Connection),
+  Http3Error
+) {
+  match streams {
+    [] -> Ok(#(events, connection))
+    [stream, ..rest] -> {
+      let q = connection.qpack
+      let assert Some(fin) = q.blocked.get(stream)
+      let assert Some(state) = connection.streams.get(stream)
+      let connection = _with_qpack(
+        connection,
+        _Qpack(
+          q.blocked.delete(stream),
+          q.acknowledged,
+          q.output,
+          q.encoder,
+          q.encoder_output
+        )
+      )
+      let #(found, connection) = _receive(connection, stream, state, fin)?
+      _unblock(connection, rest, list.concat(events, found))
+    }
+  }
+}
+
+// One frame on a request stream: the event it makes and the stream after
+// it, with the QPACK acknowledgements to send; no acknowledgements (None)
+// when the HEADERS section is blocked.
+_request_frame(
+  connection: Connection,
+  stream: Int,
+  state: _Stream,
+  frame: Frame
+) -> Result(
+  #(Option(Event), _Stream, Option(List(qpack.Acknowledgement))),
+  Http3Error
+) {
+  match frame {
+    Headers(section) -> {
+      let _ = _require(
+        state.phase < 2,
+        ErrorCode.FrameUnexpected,
+        "HEADERS after trailers"
+      )?
+      let _ = _require(
+        bit_array.byte_size(section) <= 65536,
+        ErrorCode.ExcessiveLoad,
+        "header block exceeds 64 KiB"
+      )?
+      let #(decoded, acknowledgements) = match qpack.decode_section(
+        connection.decoder,
+        stream,
+        section
+      ) {
+        Ok(value) -> Ok(value)
+        Error(problem) -> Error(
+          Http3Error(ErrorCode.QpackDecompressionFailed, problem.message)
+        )
+      }?
+      match decoded {
+        qpack.Blocked(_) -> Ok(#(None, state, None))
+        qpack.Fields(fields) -> {
+          let _ = _require(
+            field_rules.within_limit(fields, 65536),
+            ErrorCode.ExcessiveLoad,
+            "decoded field section exceeds 64 KiB"
+          )?
+          match state.phase {
+            0 -> {
+              let length = match field_rules.request(fields, True) {
+                Ok(value) -> Ok(value)
+                Error(_) -> Error(
+                  Http3Error(ErrorCode.MessageError, "invalid request fields")
+                )
+              }?
+              // RFC 9114 section 4.3.1: an http or https request names its
+              // authority, in :authority or Host, and not as an empty value.
+              let _ = _require(
+                list.any(fields, fn(field) { (
+                  field.name == ":authority" || field.name == "host"
+                  ) && field.value != ""
+                }),
+                ErrorCode.MessageError,
+                "request without an authority"
+              )?
+              Ok(
+                #(
+                  Some(Request(stream, fields, False)),
+                  _Stream(10, 1, state.buffer, length, 0, 0),
+                  Some(acknowledgements)
+                )
+              )
+            }
+            _ -> {
+              let _ = match field_rules.trailers(fields) {
+                Ok(_) -> Ok(Nil)
+                Error(_) -> Error(
+                  Http3Error(ErrorCode.MessageError, "invalid trailer fields")
+                )
+              }?
+              Ok(
+                #(
+                  Some(RequestTrailers(stream, fields)),
+                  _Stream(
+                    10,
+                    2,
+                    state.buffer,
+                    state.expected,
+                    state.received,
+                    0
+                  ),
+                  Some(acknowledgements)
+                )
+              )
+            }
+          }
+        }
+      }
+    }
+    Data(bytes) -> {
+      let _ = _require(
+        state.phase == 1,
+        ErrorCode.FrameUnexpected,
+        "DATA outside a request body"
+      )?
+      let size = state.received + bit_array.byte_size(bytes)
+      let _ = _require(
+        state.expected < 0 || size <= state.expected,
+        ErrorCode.MessageError,
+        "DATA exceeds Content-Length"
+      )?
+      Ok(
+        #(
+          Some(Body(stream, bytes, False)),
+          _Stream(10, 1, state.buffer, state.expected, size, 0),
+          Some([])
+        )
+      )
+    }
+    Unknown(kind, _) if kind != 2 && kind != 6 && kind != 8 && kind != 9 -> Ok(
+      #(None, state, Some([]))
+    )
+    _ -> Error(
+      Http3Error(
+        ErrorCode.FrameUnexpected,
+        "frame is not permitted on a request stream"
+      )
+    )
+  }
+}
+
+// FIN can follow a GREASE frame or arrive in an empty delivery. Mark the
+// last semantic event, rather than assuming the last wire frame was DATA.
+_ended(events: List(Event), stream: Int) -> List(Event) {
+  match events {
+    [Request(id, fields, _), ..rest] if id == stream -> [
+      Request(id, fields, True),
+      ..rest
+    ]
+    [Body(id, bytes, _), ..rest] if id == stream -> [
+      Body(id, bytes, True),
+      ..rest
+    ]
+    _ -> [StreamEnd(stream), ..events]
+  }
+}
+
+// Judge a frame by its header, before waiting for or parsing its payload: a
+// control-only frame on a request stream is unexpected whatever it carries
+// (RFC 9114 section 7.2), and the control stream does not buffer a frame
+// longer than 16 KiB (section 7.1).
+_check_header(kind: Int, buffer: BitArray) -> Result(Nil, Http3Error) {
+  match _varint(buffer) {
+    None -> Ok(Nil)
+    Some(#(frame, rest)) -> match kind {
+      0 -> match _varint(rest) {
+        Some(#(length, _)) if length > 16384 && _known(frame) -> Error(
+          Http3Error(ErrorCode.ExcessiveLoad, "control frame too long")
+        )
+        _ -> Ok(Nil)
+      }
+      _ -> match list.contains([3, 4, 5, 7, 13], frame) {
+        True -> Error(
+          Http3Error(
+            ErrorCode.FrameUnexpected,
+            "a control frame on a request stream"
+          )
+        )
+        False -> Ok(Nil)
+      }
+    }
+  }
+}

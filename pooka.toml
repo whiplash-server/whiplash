@@ -1,0 +1,55 @@
+name = "whiplash"
+version = "1.0.0"
+description = "HTTP/1.1, HTTP/2, HTTP/3 and WebSocket server for Pooka, on Pooka OTP"
+licences = ["Apache-2.0"]
+repository = { type = "github", user = "whiplash-server", repo = "whiplash" }
+links = [{ title = "Pooka", href = "https://pooka.run" }]
+
+[dependencies]
+pooka_stdlib = ">= 0.4.1 and < 0.5.0"
+pooka_http = ">= 1.0.0 and < 2.0.0"
+pooka_otp = ">= 1.1.0 and < 2.0.0"
+
+[dev-dependencies]
+poke = ">= 1.1.0 and < 2.0.0"
+pooka_json = ">= 1.0.0 and < 2.0.0"
+
+[[documentation.pages]]
+title = "Getting started"
+path = "getting-started.html"
+source = "docs/getting-started.md"
+
+[[documentation.pages]]
+title = "Applications"
+path = "applications.html"
+source = "docs/applications.md"
+
+[[documentation.pages]]
+title = "Streaming, files and uploads"
+path = "streaming.html"
+source = "docs/streaming.md"
+
+[[documentation.pages]]
+title = "WebSockets"
+path = "websockets.html"
+source = "docs/websockets.md"
+
+[[documentation.pages]]
+title = "TLS and HTTP/3"
+path = "tls-and-http3.html"
+source = "docs/tls-and-http3.md"
+
+[[documentation.pages]]
+title = "Logging"
+path = "logging.html"
+source = "docs/logging.md"
+
+[[documentation.pages]]
+title = "The protocol modules"
+path = "protocols.html"
+source = "docs/protocols.md"
+
+[[documentation.pages]]
+title = "Operations"
+path = "operations.html"
+source = "docs/operations.md"

@@ -1,0 +1,368 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//// llhttp's request suite, vendored in test/support/llhttp, run against the
+//// strict parser.
+////
+//// Each case is a Markdown section: a `<!-- meta={...} -->` comment, an `http`
+//// block of input and a `log` block of llhttp's callbacks. The input is
+//// normalised as llhttp's own runner does: the block's final newline is not
+//// part of it, a backslash before a line break joins the lines, every line
+//// break becomes CRLF, then `\r`, `\n`, `\t`, `\f`, `\"`, `\\`, `\xNN` and
+//// octal escapes are decoded.
+////
+//// Only strict request cases run: lenient modes, pausing and `finish` are
+//// llhttp features this parser deliberately lacks, and a pause on Upgrade or
+//// CONNECT (error codes 21 and 22) hands the connection to another protocol.
+//// A case agrees when both parsers refuse it, or both accept it and complete
+//// the same number of messages. Where Pooka's stricter policy differs, the
+//// case is listed in `_divergences` with the reason; an unlisted difference,
+//// or a listed one that no longer differs, fails the test.
+
+module llhttp_test
+
+import poke/should
+import pooka/bit_array
+import pooka/file
+import whiplash/http1.{Event, MessageEnd}
+import pooka/int
+import pooka/list
+import pooka/path
+import pooka/string
+
+class Case(title: String, input: BitArray, refused: Bool, messages: Int)
+
+/// "request" or "response": the folder, the meta type and the parser side.
+_path(kind: String, file_name: String) -> String {
+  path.join(["test", "support", "llhttp", kind, file_name])
+}
+
+/// Every comparable case of one file.
+_cases(kind: String, file_name: String) -> List(Case) {
+  let text = should.be_ok(file.read(_path(kind, file_name)))
+  let parts = string.split(text, "<!-- meta=")
+  let #(_, cases) = list.fold(
+    parts,
+    #("", []),
+    fn(acc: #(String, List(Case)), part: String) {
+      let #(title, found) = acc
+      let next_title = _last_heading(part, title)
+      match _case(kind, title, part) {
+        Some(case) -> #(next_title, [case, ..found])
+        None -> #(next_title, found)
+      }
+    }
+  )
+  list.reverse(cases)
+}
+
+// The last Markdown heading in a stretch of text names the case after it.
+_last_heading(text: String, previous: String) -> String {
+  list.fold(
+    string.split(text, "\n"),
+    previous,
+    fn(title: String, line: String) {
+      match string.starts_with(line, "#") {
+        True -> string.trim(string.replace(line, "#", ""))
+        False -> title
+      }
+    }
+  )
+}
+
+_case(kind: String, title: String, part: String) -> Option(Case) {
+  match string.split_once(part, " -->") {
+    None -> None
+    Some(#(meta, rest)) -> {
+      let compact = string.replace(meta, " ", "")
+      let strict = string.contains(compact, "\"type\":\"" + kind + "\"") && !string.contains(
+        compact,
+        "pause"
+      ) && !string.contains(compact, "skipBody")
+      match #(strict, _block(rest, "```http\n"), _block(rest, "```log\n")) {
+        #(True, Some(input), Some(log)) -> match string.contains(
+          log,
+          "error code=21"
+        ) || string.contains(log, "error code=22") {
+          True -> None
+          False -> Some(
+            Case(
+              title,
+              _normalise(input, kind == "request"),
+              string.contains(log, " error code="),
+              list.length(string.split(log, "message complete")) - 1
+            )
+          )
+        }
+        _ -> None
+      }
+    }
+  }
+}
+
+// The text between a fence and the next closing fence, without its final
+// line break.
+_block(text: String, fence: String) -> Option(String) {
+  match string.split_once(text, fence) {
+    None -> None
+    Some(#(_, after)) -> match string.split_once(after, "\n```") {
+      Some(#(body, _)) -> Some(body)
+      None -> None
+    }
+  }
+}
+
+_normalise(input: String, requests: Bool) -> BitArray {
+  let joined = string.replace(input, "\\\n", "")
+  // llhttp's samples omit Host, which RFC 9112 section 3.2 requires of every
+  // HTTP/1.1 request and this parser enforces. So that each case still tests
+  // what it was written for, a Host field follows each HTTP/1.1 request line
+  // of an input that has none.
+  let hosted = match !requests || string.contains(
+    string.lowercase(joined),
+    "\nhost:"
+  ) {
+    True -> joined
+    False -> string.replace(
+      string.replace(joined, " HTTP/1.1\n", " HTTP/1.1\nHost: llhttp.test\n"),
+      " HTTP/1.1\\r\\n",
+      " HTTP/1.1\\r\\nHost: llhttp.test\\r\\n"
+    )
+  }
+  _unescape(<<string.replace(hosted, "\n", "\r\n"):utf8>>, <<>>)
+}
+
+_unescape(bytes: BitArray, acc: BitArray) -> BitArray {
+  match bytes {
+    <<"\\x":utf8, a, b, rest:bytes>> -> {
+      let assert Ok(value) = int.parse_base(_chars(<<a, b>>), 16)
+      _unescape(rest, <<acc:bits, value>>)
+    }
+    <<"\\r":utf8, rest:bytes>> -> _unescape(rest, <<acc:bits, 13>>)
+    <<"\\n":utf8, rest:bytes>> -> _unescape(rest, <<acc:bits, 10>>)
+    <<"\\t":utf8, rest:bytes>> -> _unescape(rest, <<acc:bits, 9>>)
+    <<"\\f":utf8, rest:bytes>> -> _unescape(rest, <<acc:bits, 12>>)
+    // A backslash before a quote or another backslash is literal: chunk
+    // extensions use them as quoted-pairs.
+    <<"\\\"":utf8, rest:bytes>> -> _unescape(rest, <<acc:bits, 92, 34>>)
+    <<"\\\\":utf8, rest:bytes>> -> _unescape(rest, <<acc:bits, 92, 92>>)
+    <<"\\":utf8, rest:bytes>> -> {
+      let #(value, rest) = _octal(rest, 0, 0)
+      _unescape(rest, <<acc:bits, value>>)
+    }
+    <<c, rest:bytes>> -> _unescape(rest, <<acc:bits, c>>)
+    _ -> acc
+  }
+}
+
+// Up to three octal digits.
+_octal(bytes: BitArray, value: Int, count: Int) -> #(Int, BitArray) {
+  match bytes {
+    <<d, rest:bytes>> if count < 3 && d >= 48 && d <= 55 -> _octal(
+      rest,
+      value * 8 + d - 48,
+      count + 1
+    )
+    _ -> #(value, bytes)
+  }
+}
+
+_chars(bytes: BitArray) -> String {
+  let assert Ok(text) = bit_array.to_string(bytes)
+  text
+}
+
+/// What the strict parser makes of a case: refused, or how many messages.
+/// llhttp refuses a bad field as soon as it reads it; this parser decides at
+/// the end of the head. When llhttp refused an input that stops mid-head, the
+/// head is completed with an empty line, and the parser must then refuse.
+_verdict(kind: String, case: Case) -> #(Bool, Int) {
+  match _feed(kind, case.input) {
+    #(False, 0) if case.refused -> _feed(
+      kind,
+      <<case.input:bits, "\r\n\r\n":utf8>>
+    )
+    found -> found
+  }
+}
+
+_parser(kind: String) -> http1.Parser {
+  match kind {
+    "request" -> http1.requests(http1.default_limits())
+    _ -> http1.responses(http1.default_limits())
+  }
+}
+
+_feed(kind: String, input: BitArray) -> #(Bool, Int) {
+  match http1.feed(_parser(kind), input) {
+    Error(_) -> #(True, 0)
+    Ok(#(events, _)) -> #(
+      False,
+      list.length(list.filter(events, fn(event: Event) {
+        match event {
+          MessageEnd -> True
+          _ -> False
+        }
+      }))
+    )
+  }
+}
+
+/// Run a file's cases; return the titles that disagree, each with what
+/// llhttp and Pooka did.
+_disagreements(kind: String, file_name: String) -> List(String) {
+  list.filter_map(_cases(kind, file_name), fn(case: Case) {
+    let #(refused, messages) = _verdict(kind, case)
+    let agree = match case.refused {
+      True -> refused
+      False -> !refused && messages == case.messages
+    }
+    match agree {
+      True -> None
+      False -> Some(
+        file_name + ": " + case.title + " (llhttp " + _describe(
+          case.refused,
+          case.messages
+        ) + ", pooka " + _describe(refused, messages) + _reason(kind, case) + ")"
+      )
+    }
+  })
+}
+
+_reason(kind: String, case: Case) -> String {
+  match http1.feed(_parser(kind), case.input) {
+    Error(problem) -> ": " + int.to_string(problem.status) + " " + problem.message
+    Ok(_) -> ""
+  }
+}
+
+_describe(refused: Bool, messages: Int) -> String {
+  match refused {
+    True -> "refuses"
+    False -> "accepts " + int.to_string(messages)
+  }
+}
+
+// Titles of the cases where this parser's policy deliberately differs, with
+// the reason. Everything else in the strict request suite must agree.
+_divergences(file_name: String) -> List(String) {
+  match file_name {
+    // HTTP/0.9 ("GET /" with no version) is not supported.
+    "sample.md" -> ["No HTTP version"]
+    // The asterisk form is for OPTIONS only (RFC 9112 section 3.2.4); RTSP and
+    // ICE are other protocols, answered with 505.
+    "method.md" -> [
+      "M-SEARCH request",
+      "SOURCE request with ICE",
+      "OPTIONS request with RTSP",
+      "ANNOUNCE request with RTSP"
+    ]
+    // A fragment is never part of a request target (RFC 9112 section 3.2).
+    "uri.md" -> ["Fragment in URI"]
+    "transfer-encoding.md" -> [
+      "POST with `chunked` as last transfer-encoding",
+      "POST with `chunked` as last transfer-encoding (multiple headers)"
+    ]
+    // After a message that closes the connection, llhttp refuses more bytes.
+    // This parser reads them; the server closes after the first response.
+    "connection.md" -> [
+      "No restart when keep-alive is off (1.0)",
+      "CRLF between requests, explicit `close`",
+      "CRLF between requests, explicit `close` followed by tab"
+    ]
+    // A method is any token (RFC 9110 section 9.1), not one of a fixed list.
+    "invalid.md" -> ["HTTP protocol and ANNOUNCE method", "Invalid method"]
+    _ -> []
+  }
+}
+
+_check(file_name: String) -> Nil {
+  _check_kind("request", file_name, _divergences(file_name))
+}
+
+_check_kind(kind: String, file_name: String, expected: List(String)) -> Nil {
+  let cases = _cases(kind, file_name)
+  should.be_true(list.length(cases) > 0)
+  let found = list.map(_disagreements(kind, file_name), fn(line: String) {
+    let assert Some(#(_, rest)) = string.split_once(line, ": ")
+    let assert Some(#(title, _)) = string.split_once(rest, " (llhttp ")
+    title
+  })
+  should.equal(found, expected)
+}
+
+test "llhttp request/sample.md" {
+  _check("sample.md")
+}
+
+test "llhttp request/method.md" {
+  _check("method.md")
+}
+
+test "llhttp request/uri.md" {
+  _check("uri.md")
+}
+
+test "llhttp request/connection.md" {
+  _check("connection.md")
+}
+
+test "llhttp request/content-length.md" {
+  _check("content-length.md")
+}
+
+test "llhttp request/transfer-encoding.md" {
+  _check("transfer-encoding.md")
+}
+
+test "llhttp request/invalid.md" {
+  _check("invalid.md")
+}
+
+test "llhttp request/pipelining.md" {
+  _check("pipelining.md")
+}
+
+// --- responses, for clients ------------------------------------------------------------
+
+// Response cases where this parser's policy deliberately differs.
+_response_divergences(file_name: String) -> List(String) {
+  match file_name {
+    // RTSP, ICE and HTTP/0.9 are not HTTP/1.x: answered with 505.
+    "sample.md" -> ["RTSP response", "ICE response", "HTTP version 0.9"]
+    // llhttp refuses bytes after a message that closes the connection; this
+    // parser reads them, and a client closes after that response anyway.
+    "connection.md" -> [
+      "HTTP/1.1 with keep-alive disabled and 204 status",
+      "HTTP/1.1 with keep-alive disabled, content-length"
+    ]
+    _ -> []
+  }
+}
+
+_check_response(file_name: String) -> Nil {
+  _check_kind("response", file_name, _response_divergences(file_name))
+}
+
+test "llhttp response/sample.md" {
+  _check_response("sample.md")
+}
+
+test "llhttp response/connection.md" {
+  _check_response("connection.md")
+}
+
+test "llhttp response/content-length.md" {
+  _check_response("content-length.md")
+}
+
+test "llhttp response/transfer-encoding.md" {
+  _check_response("transfer-encoding.md")
+}
+
+test "llhttp response/invalid.md" {
+  _check_response("invalid.md")
+}
+
+test "llhttp response/pipelining.md" {
+  _check_response("pipelining.md")
+}

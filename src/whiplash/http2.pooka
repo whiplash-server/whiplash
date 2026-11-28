@@ -1,0 +1,2414 @@
+//// HTTP/2, many streams down one connection (RFC 9113).
+////
+//// Two layers, both sans-IO. The frame codec reads and writes the ten frame
+//// types of section 6. The `Connection` above it keeps everything a server
+//// must agree on with its peer: settings, stream states, the HPACK contexts
+//// and both directions of flow control. Bytes go in with `receive`, events
+//// come out; responses go in with `respond` and `send_data`, and `flush`
+//// writes whatever the peer's windows allow.
+////
+//// Cleartext HTTP/2 with prior knowledge (h2c) and HTTP/2 over TLS chosen by
+//// ALPN look the same from here: both start with the client's preface.
+
+// SPDX-License-Identifier: Apache-2.0
+
+module http2
+
+import pooka/bit
+import pooka/bit_array
+import pooka/dict.{Dict}
+import whiplash/hpack
+import whiplash/hpack/fields as field_rules
+import pooka/int
+import pooka/list
+import pooka/string
+
+/// The connection preface every client sends first (section 3.4).
+preface() -> BitArray {
+  <<"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n":utf8>>
+}
+
+/// The error codes of section 7.
+enum ErrorCode {
+  NoError,
+  ProtocolError,
+  InternalError,
+  FlowControlError,
+  SettingsTimeout,
+  StreamClosed,
+  FrameSizeError,
+  RefusedStream,
+  Cancel,
+  CompressionError,
+  ConnectError,
+  EnhanceYourCalm,
+  InadequateSecurity,
+  Http11Required
+}
+
+/// A setting's identifier and value (section 6.5.2, and RFC 8441's
+/// SETTINGS_ENABLE_CONNECT_PROTOCOL, 0x8).
+class Setting(id: Int, value: Int)
+
+/// What one end announces in its SETTINGS frame.
+class Settings(
+  header_table_size: Int,
+  enable_push: Bool,
+  max_concurrent_streams: Int,
+  initial_window_size: Int,
+  max_frame_size: Int,
+  max_header_list_size: Int,
+  enable_connect_protocol: Bool
+)
+
+/// One frame (section 6).
+class Frame {}
+
+class Data(stream: Int, end_stream: Bool, data: BitArray) is Frame
+
+class Headers(
+  stream: Int,
+  end_stream: Bool,
+  end_headers: Bool,
+  block: BitArray
+) is Frame
+
+class Priority(stream: Int, depends_on: Int, exclusive: Bool, weight: Int) is Frame
+
+class RstStream(stream: Int, code: ErrorCode) is Frame
+
+class SettingsFrame(ack: Bool, settings: List(Setting)) is Frame
+
+class PushPromise(
+  stream: Int,
+  promised: Int,
+  end_headers: Bool,
+  block: BitArray
+) is Frame
+
+class Ping(ack: Bool, opaque: BitArray) is Frame
+
+class Goaway(last_stream: Int, code: ErrorCode, debug: BitArray) is Frame
+
+class WindowUpdate(stream: Int, increment: Int) is Frame
+
+class Continuation(stream: Int, end_headers: Bool, block: BitArray) is Frame
+
+/// A frame of a type this end does not know, which it must ignore.
+class Unknown(kind: Int, flags: Int, stream: Int, payload: BitArray) is Frame
+
+/// A connection error: the connection ends with GOAWAY and this code.
+class Http2Error(code: ErrorCode, message: String)
+
+/// What the peer did, as the server sees it.
+class Event {}
+
+/// A request's header fields, decoded and checked (section 8.3.1).
+class Request(stream: Int, fields: List(hpack.Field), end_stream: Bool) is Event
+
+/// Part of a request's body.
+class Body(stream: Int, data: BitArray, end_stream: Bool) is Event
+
+/// Trailer fields, ending the request.
+class RequestTrailers(stream: Int, fields: List(hpack.Field)) is Event
+
+/// The peer reset a stream, or this end did because it was malformed.
+class StreamReset(stream: Int, code: ErrorCode) is Event
+
+/// The peer acknowledged our SETTINGS. The runtime owns the deadline; the
+/// protocol reports the acknowledgement only after the entire frame is valid.
+/// https://www.rfc-editor.org/rfc/rfc9113.html#section-6.5.3
+class SettingsAcknowledged is Event {}
+
+/// The peer is going away.
+class PeerGoaway(last_stream: Int, code: ErrorCode) is Event
+
+/// The state of one stream (section 5.1).
+enum StreamState {
+  Idle,
+  Open,
+  HalfClosedRemote,
+  HalfClosedLocal,
+  Closed
+}
+
+/// One stream: its state, both windows, data waiting for window, and the
+/// request's declared and received body lengths (-1 when undeclared).
+class Stream(
+  id: Int,
+  state: StreamState,
+  send_window: Int,
+  receive_window: Int,
+  pending: BitArray,
+  pending_end: Bool,
+  expected: Int,
+  received: Int
+)
+
+/// One connection, from the server's side. `phase` is 0 before the client's
+/// preface, 1 until its first SETTINGS, then 2. `closed` holds the ranges of
+/// client identifiers skipped over, as low/high pairs: every other identifier
+/// up to `last_stream` was used and is now closed or open.
+class Connection(
+  local: Settings,
+  remote: Settings,
+  decoder: hpack.Decoder,
+  encoder: hpack.Encoder,
+  streams: Dict(Int, Stream),
+  last_stream: Int,
+  send_window: Int,
+  receive_window: Int,
+  buffer: BitArray,
+  phase: Int,
+  headers_in_progress: Option(#(Int, BitArray, Bool)),
+  closed: List(Int),
+  queue: List(Int),
+  going_away: Bool,
+  manual_credit: Bool,
+  pending_credit: Dict(Int, Int),
+  priorities: Dict(Int, #(Int, Bool))
+)
+
+/// The defaults of section 6.5.2: 4096, push on, no stream limit, 65535,
+/// 16384, no header list limit.
+default_settings() -> Settings {
+  Settings(4096, True, 2147483647, 65535, 16384, 2147483647, False)
+}
+
+/// Settings for a server: no push, 100 concurrent streams, extended
+/// CONNECT for WebSockets over HTTP/2.
+server_settings() -> Settings {
+  Settings(4096, False, 100, 65535, 16384, 65536, True)
+}
+
+_max_window() -> Int {
+  2147483647
+}
+
+// --- error codes ------------------------------------------------------------------------
+
+/// An error code's number on the wire.
+error_code(code: ErrorCode) -> Int {
+  match code {
+    ErrorCode.NoError -> 0
+    ErrorCode.ProtocolError -> 1
+    ErrorCode.InternalError -> 2
+    ErrorCode.FlowControlError -> 3
+    ErrorCode.SettingsTimeout -> 4
+    ErrorCode.StreamClosed -> 5
+    ErrorCode.FrameSizeError -> 6
+    ErrorCode.RefusedStream -> 7
+    ErrorCode.Cancel -> 8
+    ErrorCode.CompressionError -> 9
+    ErrorCode.ConnectError -> 10
+    ErrorCode.EnhanceYourCalm -> 11
+    ErrorCode.InadequateSecurity -> 12
+    ErrorCode.Http11Required -> 13
+  }
+}
+
+/// The error code for a number. Unknown codes mean INTERNAL_ERROR
+/// (section 7).
+code_of(value: Int) -> ErrorCode {
+  match value {
+    0 -> ErrorCode.NoError
+    1 -> ErrorCode.ProtocolError
+    3 -> ErrorCode.FlowControlError
+    4 -> ErrorCode.SettingsTimeout
+    5 -> ErrorCode.StreamClosed
+    6 -> ErrorCode.FrameSizeError
+    7 -> ErrorCode.RefusedStream
+    8 -> ErrorCode.Cancel
+    9 -> ErrorCode.CompressionError
+    10 -> ErrorCode.ConnectError
+    11 -> ErrorCode.EnhanceYourCalm
+    12 -> ErrorCode.InadequateSecurity
+    13 -> ErrorCode.Http11Required
+    _ -> ErrorCode.InternalError
+  }
+}
+
+// --- the frame codec ----------------------------------------------------------------------
+
+/// The bytes of one frame.
+encode_frame(frame: Frame) -> BitArray {
+  match frame {
+    Data(stream, end, data) -> _frame(0, _flag(end, 1), stream, data)
+    Headers(stream, end, end_headers, block) -> _frame(
+      1,
+      _flag(end, 1) + _flag(end_headers, 4),
+      stream,
+      block
+    )
+    Priority(stream, depends, exclusive, weight) -> _frame(
+      2,
+      0,
+      stream,
+      <<_flag(exclusive, 1):size(1), depends:size(31), (weight - 1):size(8)>>
+    )
+    RstStream(stream, code) -> _frame(
+      3,
+      0,
+      stream,
+      <<error_code(code):size(32)>>
+    )
+    SettingsFrame(ack, settings) -> _frame(
+      4,
+      _flag(ack, 1),
+      0,
+      _settings_payload(settings, <<>>)
+    )
+    PushPromise(stream, promised, end_headers, block) -> _frame(
+      5,
+      _flag(end_headers, 4),
+      stream,
+      <<0:size(1), promised:size(31), block:bits>>
+    )
+    Ping(ack, opaque) -> _frame(6, _flag(ack, 1), 0, opaque)
+    Goaway(last, code, debug) -> _frame(
+      7,
+      0,
+      0,
+      <<0:size(1), last:size(31), error_code(code):size(32), debug:bits>>
+    )
+    WindowUpdate(stream, increment) -> _frame(
+      8,
+      0,
+      stream,
+      <<0:size(1), increment:size(31)>>
+    )
+    Continuation(stream, end_headers, block) -> _frame(
+      9,
+      _flag(end_headers, 4),
+      stream,
+      block
+    )
+    Unknown(kind, flags, stream, payload) -> _frame(
+      kind,
+      flags,
+      stream,
+      payload
+    )
+  }
+}
+
+_frame(kind: Int, flags: Int, stream: Int, payload: BitArray) -> BitArray {
+  let length = bit_array.byte_size(payload)
+  <<length:size(24), kind:size(8), flags:size(8), 0:size(1), stream:size(31), payload:bits>>
+}
+
+_flag(set: Bool, value: Int) -> Int {
+  match set {
+    True -> value
+    False -> 0
+  }
+}
+
+_settings_payload(settings: List(Setting), acc: BitArray) -> BitArray {
+  match settings {
+    [] -> acc
+    [Setting(id, value), ..rest] -> _settings_payload(
+      rest,
+      <<acc:bits, id:size(16), value:size(32)>>
+    )
+  }
+}
+
+/// One frame from the front of the bytes, and the bytes after it. `Ok(None)`
+/// when the frame has not fully arrived. Frames over `max_frame_size` are a
+/// FRAME_SIZE_ERROR.
+decode_frame(bytes: BitArray, max_frame_size: Int) -> Result(
+  Option(#(Frame, BitArray)),
+  Http2Error
+) {
+  match _decode(bytes, max_frame_size)? {
+    Some(#(frame, _, rest)) -> Ok(Some(#(frame, rest)))
+    None -> Ok(None)
+  }
+}
+
+// Also returns the payload length: flow control counts DATA padding too.
+_decode(bytes: BitArray, max: Int) -> Result(
+  Option(#(Frame, Int, BitArray)),
+  Http2Error
+) {
+  match bytes {
+    <<length:size(24), kind:size(8), flags:size(8), _:size(1), stream:size(31), rest:bits>> -> match length > max {
+      True -> Error(
+        Http2Error(
+          ErrorCode.FrameSizeError,
+          "frame exceeds SETTINGS_MAX_FRAME_SIZE"
+        )
+      )
+      False -> match rest {
+        <<payload:bytes-size(length), after:bits>> -> {
+          let frame = _payload(kind, flags, stream, payload, length)?
+          Ok(Some(#(frame, length, after)))
+        }
+        _ -> Ok(None)
+      }
+    }
+    _ -> Ok(None)
+  }
+}
+
+_payload(
+  kind: Int,
+  flags: Int,
+  stream: Int,
+  payload: BitArray,
+  length: Int
+) -> Result(Frame, Http2Error) {
+  match kind {
+    0 -> {
+      let _ = _on_stream(stream, "DATA")?
+      let data = _unpad(flags, payload)?
+      Ok(Data(stream, _has(flags, 1), data))
+    }
+    1 -> {
+      let _ = _on_stream(stream, "HEADERS")?
+      let data = _unpad(flags, payload)?
+      match _has(flags, 0x20) {
+        True -> match data {
+          <<_:size(1), depends:size(31), _:size(8), block:bits>> -> match depends == stream {
+            True -> Error(
+              Http2Error(ErrorCode.ProtocolError, "stream depends on itself")
+            )
+            False -> Ok(Headers(stream, _has(flags, 1), _has(flags, 4), block))
+          }
+          _ -> Error(
+            Http2Error(
+              ErrorCode.FrameSizeError,
+              "HEADERS too short for its priority"
+            )
+          )
+        }
+        False -> Ok(Headers(stream, _has(flags, 1), _has(flags, 4), data))
+      }
+    }
+    2 -> {
+      let _ = _on_stream(stream, "PRIORITY")?
+      match payload {
+        <<exclusive:size(1), depends:size(31), weight:size(8)>> -> Ok(
+          Priority(stream, depends, exclusive == 1, weight + 1)
+        )
+        _ -> Error(
+          Http2Error(ErrorCode.FrameSizeError, "PRIORITY must be 5 octets")
+        )
+      }
+    }
+    3 -> {
+      let _ = _on_stream(stream, "RST_STREAM")?
+      match payload {
+        <<code:size(32)>> -> Ok(RstStream(stream, code_of(code)))
+        _ -> Error(
+          Http2Error(ErrorCode.FrameSizeError, "RST_STREAM must be 4 octets")
+        )
+      }
+    }
+    4 -> {
+      let _ = _on_connection(stream, "SETTINGS")?
+      match _has(flags, 1) {
+        True -> match length {
+          0 -> Ok(SettingsFrame(True, []))
+          _ -> Error(
+            Http2Error(
+              ErrorCode.FrameSizeError,
+              "SETTINGS acknowledgement with a payload"
+            )
+          )
+        }
+        False -> match length % 6 {
+          0 -> Ok(SettingsFrame(False, _settings(payload, [])))
+          _ -> Error(
+            Http2Error(
+              ErrorCode.FrameSizeError,
+              "SETTINGS length is not a multiple of 6"
+            )
+          )
+        }
+      }
+    }
+    5 -> Error(Http2Error(ErrorCode.ProtocolError, "a client cannot push"))
+    6 -> {
+      let _ = _on_connection(stream, "PING")?
+      match length {
+        8 -> Ok(Ping(_has(flags, 1), payload))
+        _ -> Error(
+          Http2Error(ErrorCode.FrameSizeError, "PING must be 8 octets")
+        )
+      }
+    }
+    7 -> {
+      let _ = _on_connection(stream, "GOAWAY")?
+      match payload {
+        <<_:size(1), last:size(31), code:size(32), debug:bits>> -> Ok(
+          Goaway(last, code_of(code), debug)
+        )
+        _ -> Error(Http2Error(ErrorCode.FrameSizeError, "GOAWAY too short"))
+      }
+    }
+    8 -> match payload {
+      <<_:size(1), increment:size(31)>> -> Ok(WindowUpdate(stream, increment))
+      _ -> Error(
+        Http2Error(ErrorCode.FrameSizeError, "WINDOW_UPDATE must be 4 octets")
+      )
+    }
+    9 -> {
+      let _ = _on_stream(stream, "CONTINUATION")?
+      Ok(Continuation(stream, _has(flags, 4), payload))
+    }
+    _ -> Ok(Unknown(kind, flags, stream, payload))
+  }
+}
+
+_has(flags: Int, flag: Int) -> Bool {
+  bit.and(flags, flag) != 0
+}
+
+_on_stream(stream: Int, name: String) -> Result(Nil, Http2Error) {
+  match stream {
+    0 -> Error(Http2Error(ErrorCode.ProtocolError, name + " on stream 0"))
+    _ -> Ok(Nil)
+  }
+}
+
+_on_connection(stream: Int, name: String) -> Result(Nil, Http2Error) {
+  match stream {
+    0 -> Ok(Nil)
+    _ -> Error(Http2Error(ErrorCode.ProtocolError, name + " on a stream"))
+  }
+}
+
+// PADDED: a length octet, then the data, then that many octets of padding.
+_unpad(flags: Int, payload: BitArray) -> Result(BitArray, Http2Error) {
+  match _has(flags, 8) {
+    False -> Ok(payload)
+    True -> match payload {
+      <<pad:size(8), rest:bits>> -> {
+        let size = bit_array.byte_size(rest) - pad
+        match size < 0 {
+          True -> Error(
+            Http2Error(ErrorCode.ProtocolError, "padding exceeds the payload")
+          )
+          False -> match rest {
+            <<data:bytes-size(size), _:bits>> -> Ok(data)
+            _ -> Error(
+              Http2Error(ErrorCode.ProtocolError, "padding exceeds the payload")
+            )
+          }
+        }
+      }
+      _ -> Error(
+        Http2Error(
+          ErrorCode.FrameSizeError,
+          "PADDED frame without a pad length"
+        )
+      )
+    }
+  }
+}
+
+_settings(payload: BitArray, acc: List(Setting)) -> List(Setting) {
+  match payload {
+    <<id:size(16), value:size(32), rest:bits>> -> _settings(
+      rest,
+      [Setting(id, value), ..acc]
+    )
+    _ -> list.reverse(acc)
+  }
+}
+
+// --- the connection -----------------------------------------------------------------------
+
+/// A server's connection, and the SETTINGS frame to send at once.
+server(settings: Settings) -> #(Connection, BitArray) {
+  let connection = Connection(
+    settings,
+    default_settings(),
+    hpack.decoder(settings.header_table_size),
+    hpack.encoder(4096),
+    dict.empty(),
+    0,
+    65535,
+    connection_window(),
+    <<>>,
+    0,
+    None,
+    [],
+    [],
+    False,
+    False,
+    dict.empty(),
+    dict.empty()
+  )
+  // SETTINGS_NO_RFC7540_PRIORITIES (RFC 9218 section 2.1): the priority
+  // tree is ignored; the Priority field and PRIORITY_UPDATE are used.
+  let announced = [
+    Setting(2, 0),
+    Setting(3, settings.max_concurrent_streams),
+    Setting(6, settings.max_header_list_size),
+    Setting(9, 1)
+  ]
+  let announced = match settings.enable_connect_protocol {
+    True -> list.append(announced, Setting(8, 1))
+    False -> announced
+  }
+  let announced = match settings.initial_window_size == 65535 {
+    True -> announced
+    False -> list.append(announced, Setting(4, settings.initial_window_size))
+  }
+  // The connection window opens to 1 MiB at once (RFC 9113 section 6.9.2:
+  // only WINDOW_UPDATE can change it), so several streams sending bodies do
+  // not wait on each other's acknowledgements.
+  #(
+    connection,
+    <<encode_frame(SettingsFrame(False, announced)):bits, encode_frame(
+      WindowUpdate(0, connection_window() - 65535)
+      ): bits>>
+  )
+}
+
+/// The connection-level receive window this end keeps open: 1 MiB, refilled
+/// whenever half of it has been used. Each stream still has its own window.
+connection_window() -> Int {
+  1048576
+}
+
+/// A server's connection after an HTTP/1.1 upgrade or ALPN, when the
+/// preface has already been read by someone else.
+after_preface(connection: Connection) -> Connection {
+  _phase(connection, 1)
+}
+
+/// Feed bytes from the peer. Returns the events, the bytes to write back
+/// (SETTINGS and PING acknowledgements, RST_STREAM, WINDOW_UPDATE), and the
+/// connection. A connection error carries the GOAWAY to write before
+/// closing.
+receive(connection: Connection, bytes: BitArray) -> Result(
+  #(List(Event), BitArray, Connection),
+  #(Http2Error, BitArray)
+) {
+  let data = _join(connection.buffer, bytes)
+  match connection.phase {
+    0 -> match data {
+      <<"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n":utf8, rest:bits>> -> _frames(
+        _buffer(_phase(connection, 1), <<>>),
+        rest,
+        [],
+        <<>>
+      )
+      _ -> match bit_array.byte_size(data) < 24 && _prefix(data, preface()) {
+        True -> Ok(#([], <<>>, _buffer(connection, data)))
+        False -> _fail(
+          connection,
+          Http2Error(ErrorCode.ProtocolError, "invalid connection preface")
+        )
+      }
+    }
+    _ -> _frames(_buffer(connection, <<>>), data, [], <<>>)
+  }
+}
+
+_prefix(data: BitArray, whole: BitArray) -> Bool {
+  let size = bit_array.byte_size(data)
+  match whole {
+    <<start:bytes-size(size), _:bits>> -> start == data
+    _ -> False
+  }
+}
+
+_frames(
+  connection: Connection,
+  data: BitArray,
+  events: List(Event),
+  out: BitArray
+) -> Result(#(List(Event), BitArray, Connection), #(Http2Error, BitArray)) {
+  match _decode(data, connection.local.max_frame_size) {
+    Error(problem) -> _fail(connection, problem)
+    Ok(None) -> Ok(#(list.reverse(events), out, _buffer(connection, data)))
+    Ok(Some(#(frame, length, rest))) -> match _frame_in(
+      connection,
+      frame,
+      length,
+      events,
+      out
+    ) {
+      Ok(#(connection, events, out)) -> _frames(connection, rest, events, out)
+      Error(problem) -> _fail(connection, problem)
+    }
+  }
+}
+
+_fail(connection: Connection, problem: Http2Error) -> Result(
+  #(List(Event), BitArray, Connection),
+  #(Http2Error, BitArray)
+) {
+  Error(
+    #(
+      problem,
+      encode_frame(
+        Goaway(connection.last_stream, problem.code, <<problem.message:utf8>>)
+      )
+    )
+  )
+}
+
+_frame_in(
+  connection: Connection,
+  frame: Frame,
+  length: Int,
+  events: List(Event),
+  out: BitArray
+) -> Result(#(Connection, List(Event), BitArray), Http2Error) {
+  match connection.headers_in_progress {
+    Some(#(id, block, end_stream)) -> match frame {
+      Continuation(stream, end_headers, more) if stream == id -> {
+        let _ = _encoded_limit(
+          connection,
+          bit_array.byte_size(block) + bit_array.byte_size(more)
+        )?
+        let block = <<block:bits, more:bits>>
+        match end_headers {
+          False -> Ok(
+            #(
+              _progress(connection, Some(#(id, block, end_stream))),
+              events,
+              out
+            )
+          )
+          True -> _headers(
+            _progress(connection, None),
+            id,
+            block,
+            end_stream,
+            events,
+            out
+          )
+        }
+      }
+      _ -> Error(Http2Error(ErrorCode.ProtocolError, "expected CONTINUATION"))
+    }
+    None -> match connection.phase {
+      1 -> match frame {
+        SettingsFrame(False, settings) -> _settings_in(
+          _phase(connection, 2),
+          settings,
+          events,
+          out
+        )
+        _ -> Error(
+          Http2Error(
+            ErrorCode.ProtocolError,
+            "the preface must end with SETTINGS"
+          )
+        )
+      }
+      _ -> _frame_open(connection, frame, length, events, out)
+    }
+  }
+}
+
+_frame_open(
+  connection: Connection,
+  frame: Frame,
+  length: Int,
+  events: List(Event),
+  out: BitArray
+) -> Result(#(Connection, List(Event), BitArray), Http2Error) {
+  match frame {
+    Headers(stream, end_stream, end_headers, block) -> match end_headers {
+      True -> _headers(connection, stream, block, end_stream, events, out)
+      False -> {
+        // Check the identifier now, so a bad one fails before CONTINUATION.
+        let _ = _check_new_or_open(connection, stream)?
+        let _ = _encoded_limit(connection, bit_array.byte_size(block))?
+        let _ = _encoded_limit(connection, bit_array.byte_size(block))?
+        Ok(
+          #(
+            _progress(connection, Some(#(stream, block, end_stream))),
+            events,
+            out
+          )
+        )
+      }
+    }
+    Continuation(_, _, _) -> Error(
+      Http2Error(ErrorCode.ProtocolError, "CONTINUATION without HEADERS")
+    )
+    Data(stream, end_stream, data) -> _data(
+      connection,
+      stream,
+      end_stream,
+      data,
+      length,
+      events,
+      out
+    )
+    SettingsFrame(True, _) -> Ok(
+      #(connection, [SettingsAcknowledged(), ..events], out)
+    )
+    SettingsFrame(False, settings) -> _settings_in(
+      connection,
+      settings,
+      events,
+      out
+    )
+    Ping(False, opaque) -> Ok(
+      #(connection, events, <<out:bits, encode_frame(Ping(True, opaque)):bits>>)
+    )
+    Ping(True, _) -> Ok(#(connection, events, out))
+    // The peer will open no more streams; this end keeps serving the ones
+    // in flight, and PING, until it closes (section 6.8).
+    Goaway(last, code, _) -> Ok(
+      #(connection, [PeerGoaway(last, code), ..events], out)
+    )
+    WindowUpdate(stream, increment) -> _window_update(
+      connection,
+      stream,
+      increment,
+      events,
+      out
+    )
+    RstStream(stream, code) -> match _idle(connection, stream) {
+      True -> Error(
+        Http2Error(ErrorCode.ProtocolError, "RST_STREAM on an idle stream")
+      )
+      False -> Ok(
+        #(
+          _close(_discard_credit(connection, stream), stream),
+          [StreamReset(stream, code), ..events],
+          out
+        )
+      )
+    }
+    Priority(stream, depends, _, _) -> match depends == stream {
+      True -> _refuse(connection, stream, ErrorCode.ProtocolError, events, out)
+      False -> Ok(#(connection, events, out))
+    }
+    // PRIORITY_UPDATE (RFC 9218 section 7.1), on stream 0 only, naming a
+    // request stream. For an idle stream it is kept until the stream opens,
+    // within the concurrency limit; for a closed one it is ignored.
+    Unknown(16, _, stream, payload) -> match #(stream, payload) {
+      #(0, <<_:size(1), id:size(31), value:bytes>>) if id != 0 -> match connection.streams.has_key(
+        id
+      ) || (
+        _idle(connection, id) && id <= connection.last_stream + connection.local.max_concurrent_streams * 2
+      ) {
+        True -> match bit_array.to_string(value) {
+          Ok(text) -> Ok(#(_prioritize(connection, id, text), events, out))
+          Error(_) -> Ok(#(connection, events, out))
+        }
+        False -> Ok(#(connection, events, out))
+      }
+      #(0, _) -> Error(
+        Http2Error(ErrorCode.ProtocolError, "malformed PRIORITY_UPDATE")
+      )
+      _ -> Error(
+        Http2Error(ErrorCode.ProtocolError, "PRIORITY_UPDATE on a stream")
+      )
+    }
+    _ -> Ok(#(connection, events, out))
+  }
+}
+
+// A stream is idle when its identifier has never been used: above the last
+// one opened. Client streams are odd.
+_idle(connection: Connection, stream: Int) -> Bool {
+  stream > connection.last_stream && connection.streams.get(stream) == None
+}
+
+_check_new_or_open(connection: Connection, stream: Int) -> Result(
+  Nil,
+  Http2Error
+) {
+  match connection.streams.get(stream) {
+    Some(_) -> Ok(Nil)
+    None -> match stream % 2 == 0 {
+      True -> Error(
+        Http2Error(ErrorCode.ProtocolError, "a client stream must be odd")
+      )
+      False -> match stream > connection.last_stream {
+        True -> Ok(Nil)
+        False -> match _skipped(connection.closed, stream) {
+          False -> Error(
+            Http2Error(ErrorCode.StreamClosed, "HEADERS on a closed stream")
+          )
+          True -> Error(
+            Http2Error(
+              ErrorCode.ProtocolError,
+              "stream identifier went backwards"
+            )
+          )
+        }
+      }
+    }
+  }
+}
+
+// --- headers ------------------------------------------------------------------------------
+
+_headers(
+  connection: Connection,
+  stream: Int,
+  block: BitArray,
+  end_stream: Bool,
+  events: List(Event),
+  out: BitArray
+) -> Result(#(Connection, List(Event), BitArray), Http2Error) {
+  let _ = _check_new_or_open(connection, stream)?
+  // Decode first, whatever happens to the stream: the HPACK context is
+  // shared by the whole connection and must stay in step.
+  let #(fields, decoder, checked) = match hpack.decode_checked(
+    connection.decoder,
+    block
+  ) {
+    Ok(decoded) -> Ok(decoded)
+    Error(problem) -> Error(
+      Http2Error(ErrorCode.CompressionError, problem.message)
+    )
+  }?
+  let connection = _decoder(connection, decoder)
+  // A new request's Priority field (RFC 9218 section 5); a PRIORITY_UPDATE
+  // that came first wins (section 7.1).
+  let connection = match connection.streams.has_key(stream) || connection.priorities.has_key(
+    stream
+  ) {
+    True -> connection
+    False -> match _priority_field(fields) {
+      Some(value) -> _prioritize(connection, stream, value)
+      None -> connection
+    }
+  }
+  match field_rules.within_limit(fields, connection.local.max_header_list_size) {
+    False -> _refuse(
+      _last_stream(connection, int.max(connection.last_stream, stream)),
+      stream,
+      ErrorCode.EnhanceYourCalm,
+      events,
+      out
+    )
+    True -> match connection.streams.get(stream) {
+      Some(existing) -> _trailers(
+        connection,
+        existing,
+        fields,
+        end_stream,
+        events,
+        out
+      )
+      None -> {
+        let connection = _last_stream(connection, stream)
+        match connection.going_away {
+          True -> _refuse(
+            connection,
+            stream,
+            ErrorCode.RefusedStream,
+            events,
+            out
+          )
+          False -> match connection.streams.size() >= connection.local.max_concurrent_streams {
+            True -> _refuse(
+              connection,
+              stream,
+              ErrorCode.RefusedStream,
+              events,
+              out
+            )
+            False -> match match checked {
+              True -> field_rules.request_checked(
+                fields,
+                connection.local.enable_connect_protocol
+              )
+              False -> field_rules.request(
+                fields,
+                connection.local.enable_connect_protocol
+              )
+            } {
+              Error(_) -> _refuse(
+                connection,
+                stream,
+                ErrorCode.ProtocolError,
+                events,
+                out
+              )
+              Ok(expected) -> match end_stream && expected > 0 {
+                True -> _refuse(
+                  connection,
+                  stream,
+                  ErrorCode.ProtocolError,
+                  events,
+                  out
+                )
+                False -> {
+                  let state = match end_stream {
+                    True -> StreamState.HalfClosedRemote
+                    False -> StreamState.Open
+                  }
+                  let opened = Stream(
+                    stream,
+                    state,
+                    connection.remote.initial_window_size,
+                    connection.local.initial_window_size,
+                    <<>>,
+                    False,
+                    expected,
+                    0
+                  )
+                  Ok(
+                    #(
+                      _streams(
+                        connection,
+                        connection.streams.insert(stream, opened)
+                      ),
+                      [Request(stream, fields, end_stream), ..events],
+                      out
+                    )
+                  )
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+// HEADERS on an open stream are trailers: they must end it, and carry no
+// pseudo-header fields.
+_trailers(
+  connection: Connection,
+  stream: Stream,
+  fields: List(hpack.Field),
+  end_stream: Bool,
+  events: List(Event),
+  out: BitArray
+) -> Result(#(Connection, List(Event), BitArray), Http2Error) {
+  match stream.state == StreamState.Open || stream.state == StreamState.HalfClosedLocal {
+    False -> Error(
+      Http2Error(ErrorCode.StreamClosed, "HEADERS after remote END_STREAM")
+    )
+    True -> match field_rules.trailers(fields) {
+      Error(_) -> _refuse(
+        connection,
+        stream.id,
+        ErrorCode.ProtocolError,
+        events,
+        out
+      )
+      Ok(_) -> _checked_trailers(
+        connection,
+        stream,
+        fields,
+        end_stream,
+        events,
+        out
+      )
+    }
+  }
+}
+
+_checked_trailers(
+  connection: Connection,
+  stream: Stream,
+  fields: List(hpack.Field),
+  end_stream: Bool,
+  events: List(Event),
+  out: BitArray
+) -> Result(#(Connection, List(Event), BitArray), Http2Error) {
+  match stream.state {
+    StreamState.Open -> match end_stream && !list.any(
+      fields,
+      fn(f: hpack.Field) {
+        string.starts_with(f.name, ":")
+      }
+    ) {
+      True -> Ok(
+        #(
+          _remote_closed(connection, stream),
+          [RequestTrailers(stream.id, fields), ..events],
+          out
+        )
+      )
+      False -> _refuse(
+        connection,
+        stream.id,
+        ErrorCode.ProtocolError,
+        events,
+        out
+      )
+    }
+    StreamState.HalfClosedLocal -> match end_stream {
+      True -> Ok(
+        #(
+          _remote_closed(connection, stream),
+          [RequestTrailers(stream.id, fields), ..events],
+          out
+        )
+      )
+      False -> _refuse(
+        connection,
+        stream.id,
+        ErrorCode.ProtocolError,
+        events,
+        out
+      )
+    }
+    _ -> Error(
+      Http2Error(ErrorCode.StreamClosed, "HEADERS after the end of the stream")
+    )
+  }
+}
+
+// Section 8.3.1 and 8.2: the request's pseudo-header fields, in front, once
+// each, and no connection-specific or uppercase field names. Returns the
+// declared content-length, or -1.
+
+_refuse(
+  connection: Connection,
+  stream: Int,
+  code: ErrorCode,
+  events: List(Event),
+  out: BitArray
+) -> Result(#(Connection, List(Event), BitArray), Http2Error) {
+  Ok(
+    #(
+      _close(_discard_credit(connection, stream), stream),
+      [StreamReset(stream, code), ..events],
+      <<out:bits, encode_frame(RstStream(stream, code)):bits>>
+    )
+  )
+}
+
+// --- data and flow control -----------------------------------------------------------------
+
+_data_raw(
+  connection: Connection,
+  id: Int,
+  end_stream: Bool,
+  data: BitArray,
+  length: Int,
+  events: List(Event),
+  out: BitArray
+) -> Result(#(Connection, List(Event), BitArray), Http2Error) {
+  let window = connection.receive_window - length
+  let _ = match window < 0 {
+    True -> Error(
+      Http2Error(
+        ErrorCode.FlowControlError,
+        "DATA exceeds the connection window"
+      )
+    )
+    False -> Ok(Nil)
+  }?
+  // Replenish the connection window whenever half of it has been used, even
+  // for DATA on a stream about to be reset: the peer counted it.
+  let #(connection, out) = match window * 2 < connection_window() {
+    True -> #(
+      _windows(connection, connection.send_window, connection_window()),
+      <<out:bits, encode_frame(WindowUpdate(0, connection_window() - window)):bits>>
+    )
+    False -> #(_windows(connection, connection.send_window, window), out)
+  }
+  match connection.streams.get(id) {
+    None -> match _idle(connection, id) {
+      True -> Error(
+        Http2Error(ErrorCode.ProtocolError, "DATA on an idle stream")
+      )
+      False -> _refuse(connection, id, ErrorCode.StreamClosed, events, out)
+    }
+    Some(stream) -> match stream.state {
+      StreamState.Open -> _stream_data(
+        connection,
+        stream,
+        end_stream,
+        data,
+        length,
+        events,
+        out
+      )
+      StreamState.HalfClosedLocal -> _stream_data(
+        connection,
+        stream,
+        end_stream,
+        data,
+        length,
+        events,
+        out
+      )
+      _ -> _refuse(connection, id, ErrorCode.StreamClosed, events, out)
+    }
+  }
+}
+
+_stream_data(
+  connection: Connection,
+  stream: Stream,
+  end_stream: Bool,
+  data: BitArray,
+  length: Int,
+  events: List(Event),
+  out: BitArray
+) -> Result(#(Connection, List(Event), BitArray), Http2Error) {
+  let window = stream.receive_window - length
+  let received = stream.received + bit_array.byte_size(data)
+  let declared = stream.expected
+  match window < 0 {
+    True -> _refuse(
+      connection,
+      stream.id,
+      ErrorCode.FlowControlError,
+      events,
+      out
+    )
+    False -> match declared >= 0 && (
+      received > declared || (end_stream && received != declared)
+    ) {
+      True -> _refuse(
+        connection,
+        stream.id,
+        ErrorCode.ProtocolError,
+        events,
+        out
+      )
+      False -> {
+        let initial = connection.local.initial_window_size
+        let #(window, out) = match !connection.manual_credit && !end_stream && window * 2 < initial {
+          True -> #(
+            initial,
+            <<out:bits, encode_frame(WindowUpdate(stream.id, initial - window)):bits>>
+          )
+          False -> #(window, out)
+        }
+        let updated = Stream(
+          stream.id,
+          stream.state,
+          stream.send_window,
+          window,
+          stream.pending,
+          stream.pending_end,
+          declared,
+          received
+        )
+        let connection = match end_stream {
+          True -> _remote_closed(connection, updated)
+          False -> _streams(
+            connection,
+            connection.streams.insert(stream.id, updated)
+          )
+        }
+        Ok(#(connection, [Body(stream.id, data, end_stream), ..events], out))
+      }
+    }
+  }
+}
+
+_window_update(
+  connection: Connection,
+  stream: Int,
+  increment: Int,
+  events: List(Event),
+  out: BitArray
+) -> Result(#(Connection, List(Event), BitArray), Http2Error) {
+  match stream {
+    0 -> match increment {
+      0 -> Error(Http2Error(ErrorCode.ProtocolError, "WINDOW_UPDATE of 0"))
+      _ -> {
+        let window = connection.send_window + increment
+        match window > _max_window() {
+          True -> Error(
+            Http2Error(ErrorCode.FlowControlError, "connection window overflow")
+          )
+          False -> Ok(
+            #(
+              _windows(connection, window, connection.receive_window),
+              events,
+              out
+            )
+          )
+        }
+      }
+    }
+    _ -> match connection.streams.get(stream) {
+      None -> match _idle(connection, stream) {
+        True -> Error(
+          Http2Error(ErrorCode.ProtocolError, "WINDOW_UPDATE on an idle stream")
+        )
+        False -> Ok(#(connection, events, out))
+      }
+      Some(found) -> match increment {
+        0 -> _refuse(connection, stream, ErrorCode.ProtocolError, events, out)
+        _ -> {
+          let window = found.send_window + increment
+          match window > _max_window() {
+            True -> _refuse(
+              connection,
+              stream,
+              ErrorCode.FlowControlError,
+              events,
+              out
+            )
+            False -> Ok(
+              #(
+                _streams(
+                  connection,
+                  connection.streams.insert(stream, _send_window(found, window))
+                ),
+                events,
+                out
+              )
+            )
+          }
+        }
+      }
+    }
+  }
+}
+
+// --- settings -------------------------------------------------------------------------------
+
+_settings_in(
+  connection: Connection,
+  settings: List(Setting),
+  events: List(Event),
+  out: BitArray
+) -> Result(#(Connection, List(Event), BitArray), Http2Error) {
+  let connection = list.try_fold(settings, connection, _setting)?
+  Ok(
+    #(
+      connection,
+      events,
+      <<out:bits, encode_frame(SettingsFrame(True, [])):bits>>
+    )
+  )
+}
+
+_setting(connection: Connection, setting: Setting) -> Result(
+  Connection,
+  Http2Error
+) {
+  let remote = connection.remote
+  match setting {
+    Setting(1, size) -> Ok(
+      _remote(
+        _encoder(
+          connection,
+          hpack.with_peer_table_size(connection.encoder, size)
+        ),
+        Settings(
+          size,
+          remote.enable_push,
+          remote.max_concurrent_streams,
+          remote.initial_window_size,
+          remote.max_frame_size,
+          remote.max_header_list_size,
+          remote.enable_connect_protocol
+        )
+      )
+    )
+    Setting(2, value) -> match value {
+      0 -> Ok(
+        _remote(
+          connection,
+          Settings(
+            remote.header_table_size,
+            False,
+            remote.max_concurrent_streams,
+            remote.initial_window_size,
+            remote.max_frame_size,
+            remote.max_header_list_size,
+            remote.enable_connect_protocol
+          )
+        )
+      )
+      1 -> Ok(
+        _remote(
+          connection,
+          Settings(
+            remote.header_table_size,
+            True,
+            remote.max_concurrent_streams,
+            remote.initial_window_size,
+            remote.max_frame_size,
+            remote.max_header_list_size,
+            remote.enable_connect_protocol
+          )
+        )
+      )
+      _ -> Error(
+        Http2Error(
+          ErrorCode.ProtocolError,
+          "SETTINGS_ENABLE_PUSH must be 0 or 1"
+        )
+      )
+    }
+    Setting(3, value) -> Ok(
+      _remote(
+        connection,
+        Settings(
+          remote.header_table_size,
+          remote.enable_push,
+          value,
+          remote.initial_window_size,
+          remote.max_frame_size,
+          remote.max_header_list_size,
+          remote.enable_connect_protocol
+        )
+      )
+    )
+    Setting(4, value) -> match value > _max_window() {
+      True -> Error(
+        Http2Error(
+          ErrorCode.FlowControlError,
+          "SETTINGS_INITIAL_WINDOW_SIZE too large"
+        )
+      )
+      False -> {
+        // Section 6.9.2: the change applies to every open stream's window.
+        let delta = value - remote.initial_window_size
+        let streams = list.try_fold(
+          _stream_list(connection),
+          connection.streams,
+          fn(all: Dict(Int, Stream), stream: Stream) {
+            let window = stream.send_window + delta
+            match window > _max_window() {
+              True -> Error(
+                Http2Error(
+                  ErrorCode.FlowControlError,
+                  "a stream window overflowed"
+                )
+              )
+              False -> Ok(all.insert(stream.id, _send_window(stream, window)))
+            }
+          }
+        )?
+        Ok(
+          _remote(
+            _streams(connection, streams),
+            Settings(
+              remote.header_table_size,
+              remote.enable_push,
+              remote.max_concurrent_streams,
+              value,
+              remote.max_frame_size,
+              remote.max_header_list_size,
+              remote.enable_connect_protocol
+            )
+          )
+        )
+      }
+    }
+    Setting(5, value) -> match value < 16384 || value > 16777215 {
+      True -> Error(
+        Http2Error(
+          ErrorCode.ProtocolError,
+          "SETTINGS_MAX_FRAME_SIZE out of range"
+        )
+      )
+      False -> Ok(
+        _remote(
+          connection,
+          Settings(
+            remote.header_table_size,
+            remote.enable_push,
+            remote.max_concurrent_streams,
+            remote.initial_window_size,
+            value,
+            remote.max_header_list_size,
+            remote.enable_connect_protocol
+          )
+        )
+      )
+    }
+    Setting(6, value) -> Ok(
+      _remote(
+        connection,
+        Settings(
+          remote.header_table_size,
+          remote.enable_push,
+          remote.max_concurrent_streams,
+          remote.initial_window_size,
+          remote.max_frame_size,
+          value,
+          remote.enable_connect_protocol
+        )
+      )
+    )
+    Setting(8, value) -> match value {
+      0 -> Ok(connection)
+      1 -> Ok(connection)
+      _ -> Error(
+        Http2Error(
+          ErrorCode.ProtocolError,
+          "SETTINGS_ENABLE_CONNECT_PROTOCOL must be 0 or 1"
+        )
+      )
+    }
+    _ -> Ok(connection)
+  }
+}
+
+_stream_list(connection: Connection) -> List(Stream) {
+  connection.streams.values()
+}
+
+// --- sending --------------------------------------------------------------------------------
+
+/// Respond on a stream: a HEADERS frame, and CONTINUATION frames if the
+/// block is larger than the peer's frame size.
+respond(
+  connection: Connection,
+  stream: Int,
+  status: Int,
+  headers: List(hpack.Field),
+  end_stream: Bool
+) -> #(BitArray, Connection) {
+  let #(block, encoder) = hpack.encode(
+    connection.encoder,
+    [hpack.Field(":status", int.to_string(status), False), ..headers]
+  )
+  let connection = _encoder(connection, encoder)
+  let bytes = _header_frames(
+    stream,
+    block,
+    end_stream,
+    connection.remote.max_frame_size,
+    True
+  )
+  match end_stream {
+    True -> #(bytes, _local_closed(connection, stream))
+    False -> #(bytes, connection)
+  }
+}
+
+_header_frames(
+  stream: Int,
+  block: BitArray,
+  end_stream: Bool,
+  max: Int,
+  first: Bool
+) -> BitArray {
+  let size = bit_array.byte_size(block)
+  match size <= max {
+    True -> match first {
+      True -> encode_frame(Headers(stream, end_stream, True, block))
+      False -> encode_frame(Continuation(stream, True, block))
+    }
+    False -> match block {
+      <<part:bytes-size(max), rest:bits>> -> {
+        let frame = match first {
+          True -> encode_frame(Headers(stream, end_stream, False, part))
+          False -> encode_frame(Continuation(stream, False, part))
+        }
+        <<frame:bits, _header_frames(stream, rest, end_stream, max, False):bits>>
+      }
+      _ -> <<>>
+    }
+  }
+}
+
+/// Queue body bytes on a stream. Nothing is written until `flush`.
+send_data(
+  connection: Connection,
+  stream: Int,
+  data: BitArray,
+  end_stream: Bool
+) -> Connection {
+  match connection.streams.get(stream) {
+    None -> connection
+    Some(found) -> {
+      let updated = Stream(
+        found.id,
+        found.state,
+        found.send_window,
+        found.receive_window,
+        _join(found.pending, data),
+        end_stream,
+        found.expected,
+        found.received
+      )
+      // A stream is queued exactly while it has bytes or its end to send.
+      let queue = match bit_array.is_empty(found.pending) && !found.pending_end {
+        True -> list.append(connection.queue, stream)
+        False -> connection.queue
+      }
+      _queue(
+        _streams(connection, connection.streams.insert(stream, updated)),
+        queue
+      )
+    }
+  }
+}
+
+/// Write every queued byte the windows allow, as DATA frames no larger than
+/// the peer's frame size, by RFC 9218 priority: lower urgency first; within
+/// an urgency, non-incremental streams one after another in identifier
+/// order, then incremental streams sharing what is left a frame at a time.
+/// Without priorities every stream has urgency 3, non-incremental.
+flush(connection: Connection) -> #(BitArray, Connection) {
+  let #(parts, connection) = flush_parts(connection)
+  #(bit_array.concat(parts), connection)
+}
+
+/// `flush`, as parts to write in order (frame headers and slices of the
+/// queued data), so a socket can send them without copying the data again.
+flush_parts(connection: Connection) -> #(List(BitArray), Connection) {
+  let #(out, connection) = match connection.priorities.is_empty() {
+    // The common case: nothing prioritised, serve in queue order.
+    True -> _flush(connection, connection.queue, [], [])
+    False -> _flush_levels(connection, list.range(0, 7), [])
+  }
+  #(list.reverse(out), connection)
+}
+
+_priority_field(fields: List(hpack.Field)) -> Option(String) {
+  match fields {
+    [] -> None
+    [field, ..rest] -> match field.name {
+      "priority" -> Some(field.value)
+      _ -> _priority_field(rest)
+    }
+  }
+}
+
+/// The urgency (0 to 7) and incremental flag of a stream.
+priority(connection: Connection, stream: Int) -> #(Int, Bool) {
+  connection.priorities.get_or(stream, #(3, False))
+}
+
+// Read a Priority field value, a Structured Fields dictionary (RFC 9218
+// section 4): `u` from 0 to 7 and `i` a boolean; anything else, or a value
+// out of range, leaves that parameter as it was.
+_prioritize(connection: Connection, stream: Int, value: String) -> Connection {
+  let current = priority(connection, stream)
+  let updated = list.fold(
+    string.split(value, ","),
+    current,
+    fn(found: #(Int, Bool), member: String) {
+      let member = string.trim(member)
+      match string.split_once(member, "=") {
+        Some(#("u", number)) -> match int.parse(string.trim(number)) {
+          Ok(urgency) if urgency >= 0 && urgency <= 7 -> #(urgency, found.1)
+          _ -> found
+        }
+        Some(#("i", "?1")) -> #(found.0, True)
+        Some(#("i", "?0")) -> #(found.0, False)
+        Some(_) -> found
+        None -> match member {
+          "i" -> #(found.0, True)
+          _ -> found
+        }
+      }
+    }
+  )
+  Connection(
+    connection.local,
+    connection.remote,
+    connection.decoder,
+    connection.encoder,
+    connection.streams,
+    connection.last_stream,
+    connection.send_window,
+    connection.receive_window,
+    connection.buffer,
+    connection.phase,
+    connection.headers_in_progress,
+    connection.closed,
+    connection.queue,
+    connection.going_away,
+    connection.manual_credit,
+    connection.pending_credit,
+    connection.priorities.insert(stream, updated)
+  )
+}
+
+// Output parts are gathered in reverse order.
+_flush_levels(connection: Connection, levels: List(Int), out: List(BitArray)) -> #(
+  List(BitArray),
+  Connection
+) {
+  match levels {
+    [] -> #(out, connection)
+    [urgency, ..rest] -> {
+      let here = list.filter(connection.queue, fn(id: Int) {
+        priority(connection, id).0 == urgency
+      })
+      match here {
+        [] -> _flush_levels(connection, rest, out)
+        _ -> {
+          let #(incremental, ordered) = list.partition(here, fn(id: Int) {
+            priority(connection, id).1
+          })
+          let ordered = list.sort(ordered)
+          let others = list.filter(connection.queue, fn(id: Int) {
+            !list.contains(here, id)
+          })
+          // Non-incremental, in order: each as far as the windows allow.
+          let #(bytes, connection) = _flush(
+            _queue(connection, ordered),
+            ordered,
+            [],
+            out
+          )
+          let left = connection.queue
+          // Incremental: a frame each, round after round.
+          let #(bytes, connection) = _rounds(
+            _queue(connection, incremental),
+            bytes
+          )
+          let connection = _queue(
+            connection,
+            list.concat(others, list.concat(left, connection.queue))
+          )
+          _flush_levels(connection, rest, bytes)
+        }
+      }
+    }
+  }
+}
+
+// One frame per incremental stream per round while any stream progresses.
+_rounds(connection: Connection, out: List(BitArray)) -> #(
+  List(BitArray),
+  Connection
+) {
+  let before = connection.send_window
+  let #(bytes, after) = _flush_capped(connection, connection.queue, [], out)
+  match after.send_window < before && after.queue != [] {
+    True -> _rounds(after, bytes)
+    False -> #(bytes, after)
+  }
+}
+
+// `_flush`, with each stream limited to one frame of the peer's size.
+_flush_capped(
+  connection: Connection,
+  queue: List(Int),
+  waiting: List(Int),
+  out: List(BitArray)
+) -> #(List(BitArray), Connection) {
+  match queue {
+    [] -> #(out, _queue(connection, list.reverse(waiting)))
+    [id, ..rest] -> match connection.streams.get(id) {
+      None -> _flush_capped(connection, rest, waiting, out)
+      Some(stream) -> {
+        let cap = _min(connection.send_window, connection.remote.max_frame_size)
+        let #(out, stream, sent) = _stream_frames(
+          stream,
+          cap,
+          connection.remote.max_frame_size,
+          out,
+          0
+        )
+        let connection = _windows(
+          connection,
+          connection.send_window - sent,
+          connection.receive_window
+        )
+        let done = bit_array.is_empty(stream.pending)
+        let connection = match done && stream.pending_end {
+          True -> _local_closed(
+            _streams(connection, connection.streams.insert(id, stream)),
+            id
+          )
+          False -> _streams(connection, connection.streams.insert(id, stream))
+        }
+        let waiting = match done {
+          True -> waiting
+          False -> [id, ..waiting]
+        }
+        _flush_capped(connection, rest, waiting, out)
+      }
+    }
+  }
+}
+
+_flush(
+  connection: Connection,
+  queue: List(Int),
+  waiting: List(Int),
+  out: List(BitArray)
+) -> #(List(BitArray), Connection) {
+  match queue {
+    [] -> #(out, _queue(connection, list.reverse(waiting)))
+    [id, ..rest] -> match connection.streams.get(id) {
+      None -> _flush(connection, rest, waiting, out)
+      Some(stream) -> {
+        let #(out, stream, sent) = _stream_frames(
+          stream,
+          connection.send_window,
+          connection.remote.max_frame_size,
+          out,
+          0
+        )
+        let connection = _windows(
+          connection,
+          connection.send_window - sent,
+          connection.receive_window
+        )
+        let done = bit_array.is_empty(stream.pending)
+        let connection = match done && stream.pending_end {
+          True -> _local_closed(
+            _streams(connection, connection.streams.insert(id, stream)),
+            id
+          )
+          False -> _streams(connection, connection.streams.insert(id, stream))
+        }
+        let waiting = match done {
+          True -> waiting
+          False -> [id, ..waiting]
+        }
+        _flush(connection, rest, waiting, out)
+      }
+    }
+  }
+}
+
+// Frames for as much of a stream's pending data as both windows allow, as
+// reversed parts: each frame's 9-byte header, then its payload, a slice of
+// the pending data that is not copied.
+_stream_frames(
+  stream: Stream,
+  connection_window: Int,
+  max: Int,
+  out: List(BitArray),
+  sent: Int
+) -> #(List(BitArray), Stream, Int) {
+  let pending = bit_array.byte_size(stream.pending)
+  let allowed = _min(_min(stream.send_window, connection_window - sent), max)
+  match pending == 0 {
+    True -> match stream.pending_end && sent == 0 {
+      // An empty body still ends the stream.
+      True -> #([encode_frame(Data(stream.id, True, <<>>)), ..out], stream, 0)
+      False -> #(out, stream, sent)
+    }
+    False -> match allowed <= 0 {
+      True -> #(out, stream, sent)
+      False -> {
+        let size = _min(allowed, pending)
+        match stream.pending {
+          <<part:bytes-size(size), rest:bits>> -> {
+            let last = bit_array.is_empty(rest)
+            let header = <<size:size(24), 0:size(8), _flag(
+              last && stream.pending_end,
+              1
+              ): size(8), 0: size(1), stream.id: size(31)>>
+            let next = Stream(
+              stream.id,
+              stream.state,
+              stream.send_window - size,
+              stream.receive_window,
+              rest,
+              stream.pending_end,
+              stream.expected,
+              stream.received
+            )
+            _stream_frames(
+              next,
+              connection_window,
+              max,
+              [part, header, ..out],
+              sent + size
+            )
+          }
+          _ -> #(out, stream, sent)
+        }
+      }
+    }
+  }
+}
+
+/// A whole response at once: HEADERS, then as much of the body as the
+/// windows allow, the rest queued for `flush`. A HEAD or bodyless response
+/// passes an empty body and `has_body` False.
+respond_with_body(
+  connection: Connection,
+  stream: Int,
+  status: Int,
+  headers: List(hpack.Field),
+  body: BitArray,
+  has_body: Bool
+) -> #(BitArray, Connection) {
+  match has_body {
+    False -> respond(connection, stream, status, headers, True)
+    True -> {
+      let #(head, connection) = respond(
+        connection,
+        stream,
+        status,
+        headers,
+        False
+      )
+      let connection = send_data(connection, stream, body, True)
+      let #(data, connection) = flush(connection)
+      #(<<head:bits, data:bits>>, connection)
+    }
+  }
+}
+
+/// HEADERS now, and the body queued for the next `flush_parts`, which sends
+/// it as slices without copying it. The returned bytes must be written
+/// before what that flush returns.
+respond_queued(
+  connection: Connection,
+  stream: Int,
+  status: Int,
+  headers: List(hpack.Field),
+  body: BitArray,
+  has_body: Bool
+) -> #(BitArray, Connection) {
+  match has_body {
+    False -> respond(connection, stream, status, headers, True)
+    True -> {
+      let #(head, connection) = respond(
+        connection,
+        stream,
+        status,
+        headers,
+        False
+      )
+      #(head, send_data(connection, stream, body, True))
+    }
+  }
+}
+
+/// Reset a stream.
+reset(connection: Connection, stream: Int, code: ErrorCode) -> #(
+  BitArray,
+  Connection
+) {
+  #(
+    encode_frame(RstStream(stream, code)),
+    _close(_discard_credit(connection, stream), stream)
+  )
+}
+
+/// Start a graceful shutdown: GOAWAY with the last stream accepted, so the
+/// ones in flight may finish (section 6.8).
+goaway(connection: Connection, code: ErrorCode) -> #(BitArray, Connection) {
+  #(
+    encode_frame(Goaway(connection.last_stream, code, <<>>)),
+    _away(connection)
+  )
+}
+
+/// Whether no stream is open, so a connection that is going away may close.
+is_idle(connection: Connection) -> Bool {
+  connection.streams.size() == 0
+}
+
+// --- stream lifecycle -----------------------------------------------------------------------
+
+_remote_closed(connection: Connection, stream: Stream) -> Connection {
+  match stream.state {
+    StreamState.HalfClosedLocal -> _close(connection, stream.id)
+    _ -> _streams(
+      connection,
+      connection.streams.insert(
+        stream.id,
+        _state(stream, StreamState.HalfClosedRemote)
+      )
+    )
+  }
+}
+
+_local_closed(connection: Connection, id: Int) -> Connection {
+  match connection.streams.get(id) {
+    None -> connection
+    Some(stream) -> match stream.state {
+      StreamState.HalfClosedRemote -> _close(connection, id)
+      _ -> _streams(
+        connection,
+        connection.streams.insert(
+          id,
+          _state(stream, StreamState.HalfClosedLocal)
+        )
+      )
+    }
+  }
+}
+
+// Forget the stream. Its identifier stays below `last_stream`, so a late
+// frame on it is recognised as one on a closed stream.
+_close(connection: Connection, id: Int) -> Connection {
+  let connection = _last_stream(connection, id)
+  let closed = connection.closed
+  Connection(
+    connection.local,
+    connection.remote,
+    connection.decoder,
+    connection.encoder,
+    connection.streams.delete(id),
+    connection.last_stream,
+    connection.send_window,
+    connection.receive_window,
+    connection.buffer,
+    connection.phase,
+    connection.headers_in_progress,
+    closed,
+    list.filter(connection.queue, fn(other: Int) { other != id }),
+    connection.going_away,
+    connection.manual_credit,
+    connection.pending_credit,
+    connection.priorities.delete(id)
+  )
+}
+
+_state(stream: Stream, state: StreamState) -> Stream {
+  Stream(
+    stream.id,
+    state,
+    stream.send_window,
+    stream.receive_window,
+    stream.pending,
+    stream.pending_end,
+    stream.expected,
+    stream.received
+  )
+}
+
+_send_window(stream: Stream, window: Int) -> Stream {
+  Stream(
+    stream.id,
+    stream.state,
+    window,
+    stream.receive_window,
+    stream.pending,
+    stream.pending_end,
+    stream.expected,
+    stream.received
+  )
+}
+
+_skipped(ranges: List(Int), id: Int) -> Bool {
+  match ranges {
+    [low, high, ..rest] -> match id >= low && id <= high {
+      True -> True
+      False -> _skipped(rest, id)
+    }
+    _ -> False
+  }
+}
+
+// --- connection field updates ---------------------------------------------------------------
+
+_streams(c: Connection, streams: Dict(Int, Stream)) -> Connection {
+  Connection(
+    c.local,
+    c.remote,
+    c.decoder,
+    c.encoder,
+    streams,
+    c.last_stream,
+    c.send_window,
+    c.receive_window,
+    c.buffer,
+    c.phase,
+    c.headers_in_progress,
+    c.closed,
+    c.queue,
+    c.going_away,
+    c.manual_credit,
+    c.pending_credit,
+    c.priorities
+  )
+}
+
+// Identifiers a client jumps over are never usable again (RFC 9113 section
+// 5.1.1). Remember up to sixteen such ranges; older ones count as closed.
+_last_stream(c: Connection, id: Int) -> Connection {
+  let low = match c.last_stream {
+    0 -> 1
+    last -> last + 2
+  }
+  let skipped = match id > c.last_stream && id - 2 >= low {
+    True -> [low, id - 2, ..list.take(c.closed, 30)]
+    False -> c.closed
+  }
+  match id > c.last_stream {
+    True -> Connection(
+      c.local,
+      c.remote,
+      c.decoder,
+      c.encoder,
+      c.streams,
+      id,
+      c.send_window,
+      c.receive_window,
+      c.buffer,
+      c.phase,
+      c.headers_in_progress,
+      skipped,
+      c.queue,
+      c.going_away,
+      c.manual_credit,
+      c.pending_credit,
+      c.priorities
+    )
+    False -> c
+  }
+}
+
+_windows(c: Connection, send: Int, receive: Int) -> Connection {
+  Connection(
+    c.local,
+    c.remote,
+    c.decoder,
+    c.encoder,
+    c.streams,
+    c.last_stream,
+    send,
+    receive,
+    c.buffer,
+    c.phase,
+    c.headers_in_progress,
+    c.closed,
+    c.queue,
+    c.going_away,
+    c.manual_credit,
+    c.pending_credit,
+    c.priorities
+  )
+}
+
+_buffer(c: Connection, buffer: BitArray) -> Connection {
+  Connection(
+    c.local,
+    c.remote,
+    c.decoder,
+    c.encoder,
+    c.streams,
+    c.last_stream,
+    c.send_window,
+    c.receive_window,
+    buffer,
+    c.phase,
+    c.headers_in_progress,
+    c.closed,
+    c.queue,
+    c.going_away,
+    c.manual_credit,
+    c.pending_credit,
+    c.priorities
+  )
+}
+
+_phase(c: Connection, phase: Int) -> Connection {
+  Connection(
+    c.local,
+    c.remote,
+    c.decoder,
+    c.encoder,
+    c.streams,
+    c.last_stream,
+    c.send_window,
+    c.receive_window,
+    c.buffer,
+    phase,
+    c.headers_in_progress,
+    c.closed,
+    c.queue,
+    c.going_away,
+    c.manual_credit,
+    c.pending_credit,
+    c.priorities
+  )
+}
+
+_progress(c: Connection, progress: Option(#(Int, BitArray, Bool))) -> Connection {
+  Connection(
+    c.local,
+    c.remote,
+    c.decoder,
+    c.encoder,
+    c.streams,
+    c.last_stream,
+    c.send_window,
+    c.receive_window,
+    c.buffer,
+    c.phase,
+    progress,
+    c.closed,
+    c.queue,
+    c.going_away,
+    c.manual_credit,
+    c.pending_credit,
+    c.priorities
+  )
+}
+
+_decoder(c: Connection, decoder: hpack.Decoder) -> Connection {
+  Connection(
+    c.local,
+    c.remote,
+    decoder,
+    c.encoder,
+    c.streams,
+    c.last_stream,
+    c.send_window,
+    c.receive_window,
+    c.buffer,
+    c.phase,
+    c.headers_in_progress,
+    c.closed,
+    c.queue,
+    c.going_away,
+    c.manual_credit,
+    c.pending_credit,
+    c.priorities
+  )
+}
+
+_encoder(c: Connection, encoder: hpack.Encoder) -> Connection {
+  Connection(
+    c.local,
+    c.remote,
+    c.decoder,
+    encoder,
+    c.streams,
+    c.last_stream,
+    c.send_window,
+    c.receive_window,
+    c.buffer,
+    c.phase,
+    c.headers_in_progress,
+    c.closed,
+    c.queue,
+    c.going_away,
+    c.manual_credit,
+    c.pending_credit,
+    c.priorities
+  )
+}
+
+_remote(c: Connection, remote: Settings) -> Connection {
+  Connection(
+    c.local,
+    remote,
+    c.decoder,
+    c.encoder,
+    c.streams,
+    c.last_stream,
+    c.send_window,
+    c.receive_window,
+    c.buffer,
+    c.phase,
+    c.headers_in_progress,
+    c.closed,
+    c.queue,
+    c.going_away,
+    c.manual_credit,
+    c.pending_credit,
+    c.priorities
+  )
+}
+
+_queue(c: Connection, queue: List(Int)) -> Connection {
+  Connection(
+    c.local,
+    c.remote,
+    c.decoder,
+    c.encoder,
+    c.streams,
+    c.last_stream,
+    c.send_window,
+    c.receive_window,
+    c.buffer,
+    c.phase,
+    c.headers_in_progress,
+    c.closed,
+    queue,
+    c.going_away,
+    c.manual_credit,
+    c.pending_credit,
+    c.priorities
+  )
+}
+
+_away(c: Connection) -> Connection {
+  Connection(
+    c.local,
+    c.remote,
+    c.decoder,
+    c.encoder,
+    c.streams,
+    c.last_stream,
+    c.send_window,
+    c.receive_window,
+    c.buffer,
+    c.phase,
+    c.headers_in_progress,
+    c.closed,
+    c.queue,
+    True,
+    c.manual_credit,
+    c.pending_credit,
+    c.priorities
+  )
+}
+
+// --- helpers ----------------------------------------------------------------------------------
+
+_join(first: BitArray, second: BitArray) -> BitArray {
+  match first {
+    <<>> -> second
+    _ -> <<first:bits, second:bits>>
+  }
+}
+
+_min(a: Int, b: Int) -> Int {
+  match a < b {
+    True -> a
+    False -> b
+  }
+}
+
+// Limit an unfinished HEADERS/CONTINUATION sequence before concatenating it.
+// The 256 KiB hard cap is a local resource policy, separate from frame size.
+_encoded_limit(connection: Connection, size: Int) -> Result(Nil, Http2Error) {
+  match size <= int.min(
+    262144,
+    connection.local.max_header_list_size * 4 + 4096
+  ) {
+    True -> Ok(Nil)
+    False -> Error(
+      Http2Error(
+        ErrorCode.EnhanceYourCalm,
+        "encoded header block exceeds its budget"
+      )
+    )
+  }
+}
+
+/// Opt into application-controlled stream credit before the first receive.
+/// Connection credit stays automatic, so one slow stream cannot stop other
+/// streams. Consume each delivered DATA payload, or reset its stream.
+manual_flow_control(connection: Connection) -> Connection {
+  let assert True = connection.phase == 0 && connection.streams.is_empty()
+  _credit_state(connection, True, dict.empty())
+}
+
+pending_input(connection: Connection, stream: Int) -> Int {
+  connection.pending_credit.get_or(stream, 0)
+}
+
+/// Return stream credit only after the application takes ownership of bytes.
+/// Padding is consumed automatically; do not count it again. Closed/reset
+/// streams need no further stream window, but their accounting is still freed.
+consume(connection: Connection, stream: Int, count: Int) -> Result(
+  #(BitArray, Connection),
+  String
+) {
+  match connection.manual_credit && count >= 0 && count <= pending_input(
+    connection,
+    stream
+  ) {
+    False -> Error("invalid consumed DATA byte count")
+    True -> {
+      let left = pending_input(connection, stream) - count
+      let pending = match left {
+        0 -> connection.pending_credit.delete(stream)
+        _ -> connection.pending_credit.insert(stream, left)
+      }
+      let connection = _credit_state(connection, True, pending)
+      match connection.streams.get(stream) {
+        Some(found) if count > 0 && (
+          found.state == StreamState.Open || found.state == StreamState.HalfClosedLocal
+        ) -> {
+          let updated = Stream(
+            found.id,
+            found.state,
+            found.send_window,
+            found.receive_window + count,
+            found.pending,
+            found.pending_end,
+            found.expected,
+            found.received
+          )
+          Ok(
+            #(
+              encode_frame(WindowUpdate(stream, count)),
+              _streams(connection, connection.streams.insert(stream, updated))
+            )
+          )
+        }
+        _ -> Ok(#(<<>>, connection))
+      }
+    }
+  }
+}
+
+_data(
+  connection: Connection,
+  id: Int,
+  end: Bool,
+  data: BitArray,
+  length: Int,
+  events: List(Event),
+  out: BitArray
+) -> Result(#(Connection, List(Event), BitArray), Http2Error) {
+  match connection.manual_credit {
+    False -> _data_raw(connection, id, end, data, length, events, out)
+    True -> {
+      let connection = _credit_state(
+        connection,
+        True,
+        connection.pending_credit.insert(
+          id,
+          pending_input(connection, id) + length
+        )
+      )
+      let #(connection, events, out) = _data_raw(
+        connection,
+        id,
+        end,
+        data,
+        length,
+        events,
+        out
+      )?
+      match events {
+        [Body(stream, _, _), .._rest] if stream == id -> {
+          let assert Ok(#(padding_credit, connection)) = consume(
+            connection,
+            id,
+            length - bit_array.byte_size(data)
+          )
+          Ok(#(connection, events, <<out:bits, padding_credit:bits>>))
+        }
+        _ -> Ok(#(connection, events, out))
+      }
+    }
+  }
+}
+
+_discard_credit(connection: Connection, stream: Int) -> Connection {
+  _credit_state(
+    connection,
+    connection.manual_credit,
+    connection.pending_credit.delete(stream)
+  )
+}
+
+_credit_state(c: Connection, manual: Bool, pending: Dict(Int, Int)) -> Connection {
+  Connection(
+    c.local,
+    c.remote,
+    c.decoder,
+    c.encoder,
+    c.streams,
+    c.last_stream,
+    c.send_window,
+    c.receive_window,
+    c.buffer,
+    c.phase,
+    c.headers_in_progress,
+    c.closed,
+    c.queue,
+    c.going_away,
+    manual,
+    pending,
+    c.priorities
+  )
+}

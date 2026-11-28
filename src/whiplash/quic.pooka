@@ -1,0 +1,564 @@
+//// QUIC, the transport under HTTP/3 (RFC 9000).
+////
+//// This module holds the wire: variable-length integers, packet numbers,
+//// packet headers and frames. `whiplash/quic/crypto` holds the keys and the
+//// packet protection of RFC 9001, `whiplash/quic/tls` the TLS 1.3 handshake
+//// carried in CRYPTO frames, and `whiplash/quic/connection` a connection's
+//// state: streams, flow control, loss recovery (RFC 9002), migration and key
+//// updates.
+////
+//// Sans-IO, like the other protocol modules: the server owns the UDP
+//// socket.
+
+// SPDX-License-Identifier: Apache-2.0
+
+module quic
+
+import pooka/bit
+import pooka/bit_array
+import pooka/list
+
+/// Why bytes were refused, with the transport error code of RFC 9000
+/// section 20.1.
+class QuicError(code: Int, message: String)
+
+/// A variable-length integer (section 16): 1, 2, 4 or 8 bytes, the two
+/// high bits giving the length.
+encode_varint(value: Int) -> BitArray {
+  match value {
+    n if n < 0 || n > 4611686018427387903 -> panic as "QUIC varint outside 0..2^62-1"
+    n if n < 64 -> <<0:2, n:6>>
+    n if n < 16384 -> <<1:2, n:14>>
+    n if n < 1073741824 -> <<2:2, n:30>>
+    n -> <<3:2, n:62>>
+  }
+}
+
+/// How many bytes `encode_varint` uses for a value.
+varint_size(value: Int) -> Int {
+  match value {
+    n if n < 64 -> 1
+    n if n < 16384 -> 2
+    n if n < 1073741824 -> 4
+    _ -> 8
+  }
+}
+
+/// How many bytes `encode_frame` writes for a frame, without encoding it:
+/// worked out for STREAM and CRYPTO frames, which carry data, and measured
+/// for the rest.
+frame_size(frame: Frame) -> Int {
+  match frame {
+    StreamFrame(stream, offset, _, data) -> {
+      let size = bit_array.byte_size(data)
+      let offset_size = match offset {
+        0 -> 0
+        _ -> varint_size(offset)
+      }
+      1 + varint_size(stream) + offset_size + varint_size(size) + size
+    }
+    Crypto(offset, data) -> {
+      let size = bit_array.byte_size(data)
+      1 + varint_size(offset) + varint_size(size) + size
+    }
+    _ -> bit_array.byte_size(encode_frame(frame))
+  }
+}
+
+/// A variable-length integer and the bytes after it.
+decode_varint(bytes: BitArray) -> Result(#(Int, BitArray), QuicError) {
+  match bytes {
+    <<0:2, n:6, rest:bytes>> -> Ok(#(n, rest))
+    <<1:2, n:14, rest:bytes>> -> Ok(#(n, rest))
+    <<2:2, n:30, rest:bytes>> -> Ok(#(n, rest))
+    <<3:2, n:62, rest:bytes>> -> Ok(#(n, rest))
+    _ -> Error(QuicError(7, "truncated QUIC variable-length integer"))
+  }
+}
+
+/// How many bytes a packet number needs, given the largest one the peer
+/// acknowledged (Appendix A.2).
+packet_number_length(full: Int, largest_acked: Option(Int)) -> Int {
+  let previous = match largest_acked {
+    None -> -1
+    Some(n) -> n
+  }
+  let gap = full - previous
+  match gap {
+    n if full < 0 || full > 4611686018427387903 || n <= 0 -> panic as "invalid packet number history"
+    n if n < 128 -> 1
+    n if n < 32768 -> 2
+    n if n < 8388608 -> 3
+    n if n < 2147483648 -> 4
+    _ -> panic as "packet number gap exceeds four encoded bytes"
+  }
+}
+
+/// A full packet number from its truncated form (Appendix A.3).
+decode_packet_number(largest: Int, truncated: Int, bits: Int) -> Int {
+  let _ = match (bits == 8 || bits == 16 || bits == 24 || bits == 32) && largest >= -1 && largest < 4611686018427387903 {
+    True -> Nil
+    False -> panic as "invalid packet number window"
+  }
+  let window = _power(bits, 1)
+  let _ = match truncated >= 0 && truncated < window {
+    True -> Nil
+    False -> panic as "invalid truncated packet number"
+  }
+  let expected = largest + 1
+  let candidate = bit.or(bit.and(expected, bit.not(window - 1)), truncated)
+  match candidate <= expected - _power(bits - 1, 1) && candidate < 4611686018427387904 - window {
+    True -> candidate + window
+    False -> match candidate > expected + _power(bits - 1, 1) && candidate >= window {
+      True -> candidate - window
+      False -> candidate
+    }
+  }
+}
+
+/// A packet's header, once header protection is removed.
+class Header {}
+
+/// Initial, 0-RTT, Handshake and Retry packets (section 17.2).
+class LongHeader(
+  kind: LongKind,
+  version: Int,
+  destination: BitArray,
+  source: BitArray,
+  token: BitArray,
+  length: Int,
+  packet_number: Int
+) is Header
+
+/// 1-RTT packets (section 17.3).
+class ShortHeader(destination: BitArray, key_phase: Bool, packet_number: Int) is Header
+
+/// A Version Negotiation packet (section 17.2.1).
+class VersionNegotiation(
+  destination: BitArray,
+  source: BitArray,
+  versions: List(Int)
+) is Header
+
+enum LongKind {
+  Initial,
+  ZeroRtt,
+  Handshake,
+  Retry
+}
+
+/// The parts of a long header that are not protected: enough to find the
+/// connection and its keys (section 17.2). Short headers need the length of
+/// the connection IDs this end issued.
+class Invariant(
+  long: Bool,
+  version: Int,
+  destination: BitArray,
+  source: BitArray
+)
+
+/// Read the parts of a header that header protection leaves alone.
+peek(datagram: BitArray, short_cid_length: Int) -> Result(Invariant, QuicError) {
+  match datagram {
+    <<1:1, _:7, version:32, length, rest:bytes>> -> match rest {
+      <<destination:size(length)-bytes, source_length, tail:bytes>> -> match tail {
+        <<source:size(source_length)-bytes, _:bytes>> -> {
+          let _ = _require(
+            version != 1 || (length <= 20 && source_length <= 20),
+            "connection ID exceeds 20 bytes"
+          )?
+          Ok(Invariant(True, version, destination, source))
+        }
+        _ -> Error(QuicError(7, "truncated source connection ID"))
+      }
+      _ -> Error(QuicError(7, "truncated destination connection ID"))
+    }
+    <<0:1, 1:1, _:6, rest:bytes>> if short_cid_length >= 0 && short_cid_length <= 20 -> match rest {
+      <<destination:size(short_cid_length)-bytes, _:bytes>> -> Ok(
+        Invariant(False, 1, destination, <<>>)
+      )
+      _ -> Error(QuicError(7, "truncated short-header connection ID"))
+    }
+    _ -> Error(QuicError(7, "invalid or truncated QUIC invariant header"))
+  }
+}
+
+/// One frame (section 19). Only the frames HTTP/3 needs are listed; the
+/// Other known frame layouts decode as `OtherFrame`; unknown types are errors
+/// because QUIC has no generic length with which to skip them safely.
+class Frame {}
+
+class Padding(length: Int) is Frame
+
+class PingFrame is Frame {}
+
+/// Inclusive ACK intervals, newest first: #(smallest, largest).
+class Ack(largest: Int, delay: Int, ranges: List(#(Int, Int))) is Frame
+
+class AckEcn(
+  largest: Int,
+  delay: Int,
+  ranges: List(#(Int, Int)),
+  ect0: Int,
+  ect1: Int,
+  ce: Int
+) is Frame
+
+class ResetStream(stream: Int, code: Int, final_size: Int) is Frame
+
+class StopSending(stream: Int, code: Int) is Frame
+
+class Crypto(offset: Int, data: BitArray) is Frame
+
+class StreamFrame(stream: Int, offset: Int, fin: Bool, data: BitArray) is Frame
+
+class MaxData(maximum: Int) is Frame
+
+class MaxStreamData(stream: Int, maximum: Int) is Frame
+
+class MaxStreams(bidirectional: Bool, maximum: Int) is Frame
+
+class NewConnectionId(
+  sequence: Int,
+  retire_prior_to: Int,
+  id: BitArray,
+  reset_token: BitArray
+) is Frame
+
+class ConnectionClose(
+  application: Bool,
+  code: Int,
+  frame_type: Int,
+  reason: String
+) is Frame
+
+class HandshakeDone is Frame {}
+
+class OtherFrame(kind: Int, payload: BitArray) is Frame
+
+/// Every frame in a packet's payload.
+decode_frames(payload: BitArray) -> Result(List(Frame), QuicError) {
+  _frames(payload, [])
+}
+
+/// One frame's bytes.
+encode_frame(frame: Frame) -> BitArray {
+  match frame {
+    Padding(length) -> {
+      let _ = match length >= 1 {
+        True -> Nil
+        False -> panic as "empty QUIC padding"
+      }
+      <<0:size(length * 8)>>
+    }
+    PingFrame -> <<1>>
+    Ack(largest, delay, ranges) -> <<2, _ack_bytes(largest, delay, ranges):bits>>
+    AckEcn(largest, delay, ranges, ect0, ect1, ce) -> <<3, _ack_bytes(
+      largest,
+      delay,
+      ranges
+      ): bits, encode_varint(ect0): bits, encode_varint(ect1): bits, encode_varint(
+        ce
+      ): bits>>
+    ResetStream(stream, code, final_size) -> <<4, encode_varint(stream):bits, encode_varint(
+      code
+      ): bits, encode_varint(final_size): bits>>
+    StopSending(stream, code) -> <<5, encode_varint(stream):bits, encode_varint(
+      code
+      ): bits>>
+    Crypto(offset, data) -> <<6, encode_varint(offset):bits, encode_varint(
+      bit_array.byte_size(data)
+      ): bits, data: bits>>
+    StreamFrame(stream, offset, fin, data) -> {
+      let kind = 10 + match offset {
+        0 -> 0
+        _ -> 4
+      } + match fin {
+        True -> 1
+        False -> 0
+      }
+      let offset_bytes = match offset {
+        0 -> <<>>
+        _ -> encode_varint(offset)
+      }
+      <<kind, encode_varint(stream):bits, offset_bytes:bits, encode_varint(
+        bit_array.byte_size(data)
+        ): bits, data: bits>>
+    }
+    MaxData(maximum) -> <<16, encode_varint(maximum):bits>>
+    MaxStreamData(stream, maximum) -> <<17, encode_varint(stream):bits, encode_varint(
+      maximum
+      ): bits>>
+    MaxStreams(bidirectional, maximum) -> {
+      let kind = match bidirectional {
+        True -> 18
+        False -> 19
+      }
+      let _ = match maximum <= 1152921504606846976 {
+        True -> Nil
+        False -> panic as "MAX_STREAMS exceeds 2^60"
+      }
+      <<kind, encode_varint(maximum):bits>>
+    }
+    NewConnectionId(sequence, retire, id, reset) -> {
+      let size = bit_array.byte_size(id)
+      let _ = match size >= 1 && size <= 20 && bit_array.byte_size(reset) == 16 && retire <= sequence {
+        True -> Nil
+        False -> panic as "invalid NEW_CONNECTION_ID"
+      }
+      <<24, encode_varint(sequence):bits, encode_varint(retire):bits, size, id:bits, reset:bits>>
+    }
+    ConnectionClose(application, code, frame_type, reason) -> {
+      let #(kind, frame) = match application {
+        True -> #(29, <<>>)
+        False -> #(28, encode_varint(frame_type))
+      }
+      let bytes = <<reason:utf8>>
+      <<kind, encode_varint(code):bits, frame:bits, encode_varint(
+        bit_array.byte_size(bytes)
+        ): bits, bytes: bits>>
+    }
+    HandshakeDone -> <<30>>
+    OtherFrame(kind, payload) -> <<encode_varint(kind):bits, payload:bits>>
+  }
+}
+
+/// Which streams a stream ID names (section 2.1): who opened it, and
+/// whether data flows both ways.
+class StreamKind(client_initiated: Bool, bidirectional: Bool)
+
+stream_kind(stream: Int) -> StreamKind {
+  StreamKind(stream % 2 == 0, stream % 4 < 2)
+}
+
+_power(count: Int, value: Int) -> Int {
+  match count {
+    0 -> value
+    _ -> _power(count - 1, value * 2)
+  }
+}
+
+_require(condition: Bool, message: String) -> Result(Nil, QuicError) {
+  match condition {
+    True -> Ok(Nil)
+    False -> Error(QuicError(7, message))
+  }
+}
+
+_take(bytes: BitArray, length: Int) -> Result(#(BitArray, BitArray), QuicError) {
+  match bytes {
+    <<first:size(length)-bytes, rest:bytes>> -> Ok(#(first, rest))
+    _ -> Error(QuicError(7, "truncated QUIC frame payload"))
+  }
+}
+
+_sized(bytes: BitArray) -> Result(#(BitArray, BitArray), QuicError) {
+  let #(length, rest) = decode_varint(bytes)?
+  _take(rest, length)
+}
+
+_frames(bytes: BitArray, acc: List(Frame)) -> Result(List(Frame), QuicError) {
+  match bytes {
+    <<>> -> Ok(list.reverse(acc))
+    <<0, rest:bytes>> -> {
+      let #(count, rest) = _padding(rest, 1)
+      _frames(rest, [Padding(count), ..acc])
+    }
+    _ -> {
+      let #(kind, rest) = decode_varint(bytes)?
+      let #(frame, rest) = _frame(kind, rest)?
+      _frames(rest, [frame, ..acc])
+    }
+  }
+}
+
+_padding(bytes: BitArray, count: Int) -> #(Int, BitArray) {
+  match bytes {
+    <<0, rest:bytes>> -> _padding(rest, count + 1)
+    _ -> #(count, bytes)
+  }
+}
+
+_frame(kind: Int, bytes: BitArray) -> Result(#(Frame, BitArray), QuicError) {
+  match kind {
+    0 -> Ok(#(Padding(1), bytes))
+    1 -> Ok(#(PingFrame(), bytes))
+    value if value == 2 || value == 3 -> {
+      let #(largest, rest) = decode_varint(bytes)?
+      let #(delay, rest) = decode_varint(rest)?
+      let #(count, rest) = decode_varint(rest)?
+      let #(length, rest) = decode_varint(rest)?
+      let _ = _require(
+        length <= largest && count * 2 <= bit_array.byte_size(rest),
+        "invalid ACK range count or first range"
+      )?
+      let #(ranges, rest) = _ack_ranges(
+        rest,
+        count,
+        largest - length,
+        [#(largest - length, largest)]
+      )?
+      match value {
+        2 -> Ok(#(Ack(largest, delay, ranges), rest))
+        _ -> {
+          let #(ect0, rest) = decode_varint(rest)?
+          let #(ect1, rest) = decode_varint(rest)?
+          let #(ce, rest) = decode_varint(rest)?
+          Ok(#(AckEcn(largest, delay, ranges, ect0, ect1, ce), rest))
+        }
+      }
+    }
+    4 -> {
+      let #(stream, rest) = decode_varint(bytes)?
+      let #(code, rest) = decode_varint(rest)?
+      let #(size, rest) = decode_varint(rest)?
+      Ok(#(ResetStream(stream, code, size), rest))
+    }
+    5 -> {
+      let #(stream, rest) = decode_varint(bytes)?
+      let #(code, rest) = decode_varint(rest)?
+      Ok(#(StopSending(stream, code), rest))
+    }
+    6 -> {
+      let #(offset, rest) = decode_varint(bytes)?
+      let #(data, rest) = _sized(rest)?
+      let _ = _require(
+        offset + bit_array.byte_size(data) <= 4611686018427387903,
+        "CRYPTO offset overflow"
+      )?
+      Ok(#(Crypto(offset, data), rest))
+    }
+    value if value >= 8 && value <= 15 -> {
+      let #(stream, rest) = decode_varint(bytes)?
+      let #(offset, rest) = match bit.and(value, 4) {
+        0 -> Ok(#(0, rest))
+        _ -> decode_varint(rest)
+      }?
+      let #(data, rest) = match bit.and(value, 2) {
+        0 -> Ok(#(rest, <<>>))
+        _ -> _sized(rest)
+      }?
+      let _ = _require(
+        offset + bit_array.byte_size(data) <= 4611686018427387903,
+        "STREAM offset overflow"
+      )?
+      Ok(#(StreamFrame(stream, offset, bit.and(value, 1) == 1, data), rest))
+    }
+    16 -> {
+      let #(maximum, rest) = decode_varint(bytes)?
+      Ok(#(MaxData(maximum), rest))
+    }
+    17 -> {
+      let #(stream, rest) = decode_varint(bytes)?
+      let #(maximum, rest) = decode_varint(rest)?
+      Ok(#(MaxStreamData(stream, maximum), rest))
+    }
+    value if value == 18 || value == 19 -> {
+      let #(maximum, rest) = decode_varint(bytes)?
+      let _ = _require(
+        maximum <= 1152921504606846976,
+        "MAX_STREAMS exceeds 2^60"
+      )?
+      Ok(#(MaxStreams(value == 18, maximum), rest))
+    }
+    24 -> {
+      let #(sequence, rest) = decode_varint(bytes)?
+      let #(retire, rest) = decode_varint(rest)?
+      let _ = _require(retire <= sequence, "retire_prior_to exceeds sequence")?
+      match rest {
+        <<length, rest:bytes>> if length >= 1 && length <= 20 -> {
+          let #(id, rest) = _take(rest, length)?
+          let #(reset, rest) = _take(rest, 16)?
+          Ok(#(NewConnectionId(sequence, retire, id, reset), rest))
+        }
+        _ -> Error(QuicError(7, "invalid NEW_CONNECTION_ID length"))
+      }
+    }
+    value if value == 28 || value == 29 -> {
+      let #(code, rest) = decode_varint(bytes)?
+      let #(frame, rest) = match value {
+        28 -> decode_varint(rest)
+        _ -> Ok(#(0, rest))
+      }?
+      let #(reason, rest) = _sized(rest)?
+      match bit_array.to_string(reason) {
+        Ok(reason) -> Ok(
+          #(ConnectionClose(value == 29, code, frame, reason), rest)
+        )
+        Error(_) -> Error(QuicError(7, "invalid close reason UTF-8"))
+      }
+    }
+    30 -> Ok(#(HandshakeDone(), bytes))
+    _ -> _other(kind, bytes)
+  }
+}
+
+// Known transport frames not yet used by the connection retain their exact
+// payload. An unknown type cannot be skipped: unlike HTTP/3, it has no length.
+_other(kind: Int, bytes: BitArray) -> Result(#(Frame, BitArray), QuicError) {
+  let rest = match kind {
+    7 -> {
+      let #(_, rest) = _sized(bytes)?
+      Ok(rest)
+    }
+    value if value == 20 || value == 22 || value == 23 || value == 25 -> {
+      let #(_, rest) = decode_varint(bytes)?
+      Ok(rest)
+    }
+    21 -> {
+      let #(_, rest) = decode_varint(bytes)?
+      let #(_, rest) = decode_varint(rest)?
+      Ok(rest)
+    }
+    value if value == 26 || value == 27 -> {
+      let #(_, rest) = _take(bytes, 8)?
+      Ok(rest)
+    }
+    _ -> Error(QuicError(7, "unknown QUIC frame type"))
+  }?
+  let length = bit_array.byte_size(bytes) - bit_array.byte_size(rest)
+  let #(payload, _) = _take(bytes, length)?
+  Ok(#(OtherFrame(kind, payload), rest))
+}
+
+_ack_ranges(bytes: BitArray, count: Int, previous: Int, acc: List(#(Int, Int))) -> Result(
+  #(List(#(Int, Int)), BitArray),
+  QuicError
+) {
+  match count {
+    0 -> Ok(#(list.reverse(acc), bytes))
+    _ -> {
+      let #(gap, rest) = decode_varint(bytes)?
+      let #(length, rest) = decode_varint(rest)?
+      let high = previous - gap - 2
+      let low = high - length
+      let _ = _require(low >= 0, "ACK range underflow")?
+      _ack_ranges(rest, count - 1, low, [#(low, high), ..acc])
+    }
+  }
+}
+
+_ack_bytes(largest: Int, delay: Int, ranges: List(#(Int, Int))) -> BitArray {
+  match ranges {
+    [#(low, high), ..rest] if low >= 0 && high == largest && low <= high -> <<encode_varint(
+      largest
+      ): bits, encode_varint(delay): bits, encode_varint(list.length(rest)): bits, encode_varint(
+        high - low
+      ): bits, _ack_more(rest, low, <<>>): bits>>
+    _ -> panic as "invalid ACK intervals"
+  }
+}
+
+_ack_more(ranges: List(#(Int, Int)), previous: Int, bytes: BitArray) -> BitArray {
+  match ranges {
+    [] -> bytes
+    [#(low, high), ..rest] if low >= 0 && low <= high && high <= previous - 2 -> _ack_more(
+      rest,
+      low,
+      <<bytes:bits, encode_varint(previous - high - 2):bits, encode_varint(
+        high - low
+        ): bits>>
+    )
+    _ -> panic as "invalid ACK interval order"
+  }
+}

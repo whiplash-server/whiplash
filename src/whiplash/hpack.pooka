@@ -1,0 +1,741 @@
+//// Headers, folded small for the journey: HPACK, the compression HTTP/2
+//// uses for its fields (RFC 7541).
+////
+//// A `Decoder` and an `Encoder` each keep a dynamic table that both ends of
+//// a connection grow in step, so they are values you pass along: decoding a
+//// block returns the fields and the decoder to use for the next block.
+////
+//// The package is sans-IO: it never touches a socket. HTTP/2 servers and
+//// clients feed it header blocks and get fields back.
+
+// SPDX-License-Identifier: Apache-2.0
+
+module hpack
+
+import pooka/bit_array
+import whiplash/hpack/tables
+import pooka/int
+import pooka/list
+
+/// One header field. `never_index` marks a value that must never be stored
+/// in a compression table, such as a password or a cookie with a secret
+/// (RFC 7541, section 7.1).
+class Field(name: String, value: String, never_index: Bool)
+
+/// Why a header block could not be decoded. Every one of them is a
+/// connection error of type COMPRESSION_ERROR in HTTP/2.
+class HpackError(message: String)
+
+/// The decoding side of one connection: its dynamic table, and the largest
+/// size the peer may ask that table to be.
+class Decoder(table: Table, max_table_size: Int, tainted: Bool)
+
+/// The encoding side of one connection. `pending` is a table size the
+/// next block must announce first, or -1.
+class Encoder(table: Table, max_table_size: Int, huffman: Bool, pending: Int)
+
+/// The dynamic table: newest entry first, with its size in octets as
+/// RFC 7541 section 4.1 counts it (name, value and 32 per entry).
+/// Retain original octet counts: a non-UTF-8 field mapped to text can have
+/// a different UTF-8 size. Eviction must use the wire bytes (RFC 7541 4.1).
+class Entry(name: String, value: String, name_size: Int, value_size: Int)
+
+class Table(entries: List(Entry), size: Int, capacity: Int)
+
+/// A decoder whose dynamic table may grow to `max_table_size` octets: 4096
+/// unless SETTINGS_HEADER_TABLE_SIZE says otherwise.
+decoder(max_table_size: Int) -> Decoder {
+  Decoder(Table([], 0, max_table_size), max_table_size, False)
+}
+
+/// An encoder that may use `max_table_size` octets of dynamic table, and
+/// Huffman-codes strings when that makes them shorter.
+encoder(max_table_size: Int) -> Encoder {
+  Encoder(Table([], 0, max_table_size), max_table_size, True, -1)
+}
+
+/// The same encoder, writing every string literally.
+without_huffman(encoder: Encoder) -> Encoder {
+  Encoder(encoder.table, encoder.max_table_size, False, encoder.pending)
+}
+
+/// Decode one complete header block.
+decode(decoder: Decoder, block: BitArray) -> Result(
+  #(List(Field), Decoder),
+  HpackError
+) {
+  let #(fields, decoder, _) = decode_checked(decoder, block)?
+  Ok(#(fields, decoder))
+}
+
+/// Decode a block, and say whether every field is a valid HTTP/2 field
+/// (RFC 9113 section 8.2.1): a lowercase token name, optionally after a
+/// colon, and a value without controls or edge whitespace. Literals are
+/// checked as they are decoded; static entries are valid by construction,
+/// and dynamic entries were checked when they were inserted. Once an invalid
+/// field has entered the table, every later block reports False, so the
+/// caller checks it in full. An invalid field is a malformed message, not a
+/// decoding error: the tables stay in step either way.
+decode_checked(decoder: Decoder, block: BitArray) -> Result(
+  #(List(Field), Decoder, Bool),
+  HpackError
+) {
+  _block(
+    decoder.table,
+    decoder.max_table_size,
+    block,
+    [],
+    True,
+    !decoder.tainted,
+    decoder.tainted
+  )
+}
+
+/// Encode fields as one header block.
+encode(encoder: Encoder, fields: List(Field)) -> #(BitArray, Encoder) {
+  let start = match encoder.pending {
+    -1 -> <<>>
+    size -> encode_integer(size, 5, 0x20)
+  }
+  let #(bytes, table) = _encode_fields(
+    fields,
+    encoder.table,
+    encoder.huffman,
+    start
+  )
+  #(bytes, Encoder(table, encoder.max_table_size, encoder.huffman, -1))
+}
+
+/// Change the size the decoder accepts, after the local SETTINGS frame that
+/// announced it has been acknowledged. A smaller size evicts at once.
+with_max_table_size(decoder: Decoder, size: Int) -> Decoder {
+  let table = decoder.table
+  let #(entries, used) = _fit(table.entries, _min(table.capacity, size))
+  Decoder(
+    Table(entries, used, _min(table.capacity, size)),
+    size,
+    decoder.tainted
+  )
+}
+
+/// The peer's SETTINGS_HEADER_TABLE_SIZE changed. The encoder shrinks its
+/// table to fit, and tells the decoder so at the start of the next block.
+with_peer_table_size(encoder: Encoder, size: Int) -> Encoder {
+  let capacity = _min(encoder.table.capacity, size)
+  let #(entries, used) = _fit(encoder.table.entries, capacity)
+  Encoder(Table(entries, used, capacity), size, encoder.huffman, capacity)
+}
+
+/// The `index`th entry of the static table, from 1 to 61 (Appendix A).
+static_entry(index: Int) -> Option(#(String, String)) {
+  tables.static_entry(index)
+}
+
+/// An integer with an `prefix`-bit prefix, the first octet's other bits
+/// set from `flags` (RFC 7541 section 5.1).
+encode_integer(value: Int, prefix: Int, flags: Int) -> BitArray {
+  let limit = _mask(prefix)
+  let assert True = value >= 0 && flags >= 0 && flags <= 255 && flags % (
+    limit + 1
+  ) == 0
+  match value < limit {
+    True -> <<(flags + value)>>
+    False -> _integer_tail(value - limit, <<(flags + limit)>>)
+  }
+}
+
+_integer_tail(value: Int, acc: BitArray) -> BitArray {
+  match value < 128 {
+    True -> <<acc:bits, value>>
+    False -> _integer_tail(
+      _quotient(value, 128),
+      <<acc:bits, (value % 128 + 128)>>
+    )
+  }
+}
+
+/// An integer with a `prefix`-bit prefix, and what follows it.
+decode_integer(bytes: BitArray, prefix: Int) -> Result(
+  #(Int, BitArray),
+  HpackError
+) {
+  let _ = match prefix >= 1 && prefix <= 8 {
+    True -> Ok(Nil)
+    False -> Error(HpackError("integer prefix must be between 1 and 8 bits"))
+  }?
+  let skip = 8 - prefix
+  match bytes {
+    <<_:size(skip), value:size(prefix), rest:bits>> -> {
+      let limit = _mask(prefix)
+      match value < limit {
+        True -> Ok(#(value, rest))
+        False -> _integer_more(rest, limit, 1, 0)
+      }
+    }
+    _ -> Error(HpackError("truncated integer"))
+  }
+}
+
+// At most five continuation octets: 2^35 is far beyond any length or index
+// a peer may legitimately send, and stops a stream of 0x80 octets early.
+_integer_more(bytes: BitArray, value: Int, scale: Int, count: Int) -> Result(
+  #(Int, BitArray),
+  HpackError
+) {
+  match count >= 5 {
+    True -> Error(HpackError("integer too large"))
+    False -> match bytes {
+      <<1:size(1), part:size(7), rest:bits>> -> _integer_more(
+        rest,
+        value + part * scale,
+        scale * 128,
+        count + 1
+      )
+      <<0:size(1), part:size(7), rest:bits>> -> Ok(
+        #(value + part * scale, rest)
+      )
+      _ -> Error(HpackError("truncated integer"))
+    }
+  }
+}
+
+/// Text as the Huffman code of Appendix B.
+huffman_encode(text: String) -> BitArray {
+  _huffman_bytes(<<text:utf8>>)
+}
+
+_huffman_bytes(bytes: BitArray) -> BitArray {
+  let coded = _huffman_codes(bytes, <<>>)
+  let padding = 8 - bit_array.bit_size(coded) % 8
+  match padding {
+    8 -> coded
+    _ -> <<coded:bits, 255:size(padding)>>
+  }
+}
+
+_huffman_codes(bytes: BitArray, acc: BitArray) -> BitArray {
+  match bytes {
+    <<byte, rest:bytes>> -> {
+      let #(code, length) = tables.huffman_code(byte)
+      _huffman_codes(rest, <<acc:bits, code:size(length)>>)
+    }
+    _ -> acc
+  }
+}
+
+_huffman_length(bytes: BitArray, bits: Int) -> Int {
+  match bytes {
+    <<byte, rest:bytes>> -> {
+      let #(_, length) = tables.huffman_code(byte)
+      _huffman_length(rest, bits + length)
+    }
+    _ -> _quotient(bits + 7, 8)
+  }
+}
+
+/// Huffman-coded octets as text. Padding longer than 7 bits, padding that
+/// is not the most significant bits of EOS, and an encoded EOS are errors.
+huffman_decode(bytes: BitArray) -> Result(String, HpackError) {
+  let decoded = huffman_decode_bytes(bytes)?
+  Ok(_text(decoded))
+}
+
+/// Decode to the original octets, for protocols that must account table size
+/// independently of text conversion.
+huffman_decode_bytes(bytes: BitArray) -> Result(BitArray, HpackError) {
+  _huffman_decode(bytes, 0, True, <<>>)
+}
+
+// Four bits at a time through the generated state machine. `accept` says
+// whether the bits since the last whole symbol are a valid end: fewer than
+// eight, and all ones.
+_huffman_decode(bytes: BitArray, state: Int, accept: Bool, acc: BitArray) -> Result(
+  BitArray,
+  HpackError
+) {
+  match bytes {
+    <<high:size(4), low:size(4), rest:bytes>> -> {
+      let #(middle, first, _) = tables.huffman_step(state, high)
+      match middle {
+        -1 -> Error(HpackError("Huffman string contains EOS"))
+        _ -> {
+          let acc = _emit(acc, first)
+          let #(next, second, accept) = tables.huffman_step(middle, low)
+          match next {
+            -1 -> Error(HpackError("Huffman string contains EOS"))
+            _ -> _huffman_decode(rest, next, accept, _emit(acc, second))
+          }
+        }
+      }
+    }
+    <<>> -> match accept {
+      True -> Ok(acc)
+      False -> Error(HpackError("invalid Huffman padding"))
+    }
+    _ -> Error(HpackError("Huffman string is not whole octets"))
+  }
+}
+
+_emit(acc: BitArray, symbol: Int) -> BitArray {
+  match symbol {
+    0 -> acc
+    _ -> <<acc:bits, (symbol - 1)>>
+  }
+}
+
+// --- decoding ----------------------------------------------------------------------------
+
+_block(
+  table: Table,
+  max: Int,
+  bytes: BitArray,
+  fields: List(Field),
+  first: Bool,
+  valid: Bool,
+  tainted: Bool
+) -> Result(#(List(Field), Decoder, Bool), HpackError) {
+  match bytes {
+    <<>> -> Ok(#(list.reverse(fields), Decoder(table, max, tainted), valid))
+    // Indexed field (6.1).
+    <<1:size(1), _:bits>> -> {
+      let #(index, rest) = decode_integer(bytes, 7)?
+      let Entry(name, value, _, _) = _lookup(table, index)?
+      _block(
+        table,
+        max,
+        rest,
+        [Field(name, value, False), ..fields],
+        False,
+        valid,
+        tainted
+      )
+    }
+    // Literal with incremental indexing (6.2.1).
+    <<1:size(2), _:bits>> -> {
+      let #(index, rest) = decode_integer(bytes, 6)?
+      let #(name, rest, name_size) = _name(table, index, rest)?
+      let #(value, rest, value_size) = _string(rest)?
+      let ok = _field_ok(name, value)
+      _block(
+        _insert_entry(table, Entry(name, value, name_size, value_size)),
+        max,
+        rest,
+        [Field(name, value, False), ..fields],
+        False,
+        valid && ok,
+        tainted || !ok
+      )
+    }
+    // Dynamic table size update (6.3), only before the first field.
+    <<1:size(3), _:bits>> -> match first {
+      False -> Error(HpackError("table size update after a field"))
+      True -> {
+        let #(size, rest) = decode_integer(bytes, 5)?
+        match size > max {
+          True -> Error(HpackError("table size update above the maximum"))
+          False -> {
+            let #(entries, used) = _fit(table.entries, size)
+            _block(
+              Table(entries, used, size),
+              max,
+              rest,
+              fields,
+              True,
+              valid,
+              tainted
+            )
+          }
+        }
+      }
+    }
+    // Literal never indexed (6.2.3), or without indexing (6.2.2).
+    <<0:size(3), never:size(1), _:bits>> -> {
+      let #(index, rest) = decode_integer(bytes, 4)?
+      let #(name, rest, _) = _name(table, index, rest)?
+      let #(value, rest, _) = _string(rest)?
+      _block(
+        table,
+        max,
+        rest,
+        [Field(name, value, never == 1), ..fields],
+        False,
+        valid && _field_ok(name, value),
+        tainted
+      )
+    }
+    _ -> Error(HpackError("truncated header block"))
+  }
+}
+
+_lookup(table: Table, index: Int) -> Result(Entry, HpackError) {
+  match index {
+    0 -> Error(HpackError("index 0"))
+    _ -> match index <= 61 {
+      True -> match tables.static_entry(index) {
+        Some(#(name, value)) -> Ok(_entry(name, value))
+        None -> Error(HpackError("unknown static index"))
+      }
+      False -> match _nth(table.entries, index - 62) {
+        Some(entry) -> Ok(entry)
+        None -> Error(HpackError("index past the dynamic table"))
+      }
+    }
+  }
+}
+
+_name(table: Table, index: Int, rest: BitArray) -> Result(
+  #(String, BitArray, Int),
+  HpackError
+) {
+  match index {
+    0 -> _string(rest)
+    _ -> {
+      let Entry(name, _, name_size, _) = _lookup(table, index)?
+      Ok(#(name, rest, name_size))
+    }
+  }
+}
+
+// A string literal (5.2): a Huffman flag, a 7-bit-prefix length, octets.
+_string(bytes: BitArray) -> Result(#(String, BitArray, Int), HpackError) {
+  let #(length, rest) = decode_integer(bytes, 7)?
+  match #(bytes, rest) {
+    #(<<huffman:size(1), _:bits>>, <<data:bytes-size(length), rest:bits>>) -> match huffman {
+      1 -> {
+        let decoded = _huffman_decode(data, 0, True, <<>>)?
+        Ok(#(_text(decoded), rest, bit_array.byte_size(decoded)))
+      }
+      _ -> Ok(#(_text(data), rest, bit_array.byte_size(data)))
+    }
+    _ -> Error(HpackError("truncated string literal"))
+  }
+}
+
+// --- the dynamic table ------------------------------------------------------------------
+
+_entry(name: String, value: String) -> Entry {
+  Entry(
+    name,
+    value,
+    bit_array.byte_size(<<name:utf8>>),
+    bit_array.byte_size(<<value:utf8>>)
+  )
+}
+
+_entry_size(name: String, value: String) -> Int {
+  _stored_size(_entry(name, value))
+}
+
+_stored_size(entry: Entry) -> Int {
+  entry.name_size + entry.value_size + 32
+}
+
+// Section 4.4: evict from the oldest end until the new entry fits. An entry
+// larger than the whole table empties it and is not added.
+_insert(table: Table, name: String, value: String) -> Table {
+  _insert_entry(table, _entry(name, value))
+}
+
+_insert_entry(table: Table, entry: Entry) -> Table {
+  let size = _stored_size(entry)
+  match size > table.capacity {
+    True -> Table([], 0, table.capacity)
+    False -> {
+      let #(entries, used) = _fit(table.entries, table.capacity - size)
+      Table([entry, ..entries], used + size, table.capacity)
+    }
+  }
+}
+
+// Keep the newest entries whose sizes add up to at most `capacity`.
+_fit(entries: List(Entry), capacity: Int) -> #(
+  List(Entry),
+  Int
+) {
+  _fit_loop(entries, capacity, [], 0)
+}
+
+_fit_loop(
+  entries: List(Entry),
+  capacity: Int,
+  kept: List(Entry),
+  used: Int
+) -> #(List(Entry), Int) {
+  match entries {
+    [entry, ..rest] -> {
+      let size = used + _stored_size(entry)
+      match size > capacity {
+        True -> #(list.reverse(kept), used)
+        False -> _fit_loop(rest, capacity, [entry, ..kept], size)
+      }
+    }
+    [] -> #(list.reverse(kept), used)
+  }
+}
+
+// --- encoding ----------------------------------------------------------------------------
+
+_encode_fields(
+  fields: List(Field),
+  table: Table,
+  huffman: Bool,
+  acc: BitArray
+) -> #(BitArray, Table) {
+  match fields {
+    [] -> #(acc, table)
+    [field, ..rest] -> {
+      let #(bytes, table) = _encode_field(field, table, huffman)
+      _encode_fields(rest, table, huffman, <<acc:bits, bytes:bits>>)
+    }
+  }
+}
+
+// Whole matches are indexed. Otherwise the field is a literal: never indexed
+// when marked so, added to the table when it fits, and named by index when
+// either table has the name. Values that change with every response, such
+// as Date, are sent without indexing: storing them would only evict entries
+// the next block could have used.
+_transient(name: String) -> Bool {
+  match name {
+    "date" -> True
+    _ -> False
+  }
+}
+
+_encode_field(field: Field, table: Table, huffman: Bool) -> #(BitArray, Table) {
+  let static = match field.never_index {
+    True -> 0
+    False -> tables.static_field(field.name, field.value)
+  }
+  match static {
+    0 -> match _find(table.entries, field.name, field.value, 62) {
+      #(index, _) if index > 0 && !field.never_index -> #(
+        encode_integer(index, 7, 0x80),
+        table
+      )
+      #(_, dynamic_name) -> {
+        let name_index = match tables.static_name(field.name) {
+          0 -> dynamic_name
+          found -> found
+        }
+        // A transient value is never seen again: Huffman coding it costs
+        // more time than its few saved octets are worth.
+        let value = _literal(field.value, huffman && !_transient(field.name))
+        match field.never_index {
+          True -> #(
+            <<encode_integer(name_index, 4, 0x10):bits, _named(
+              name_index,
+              field.name,
+              huffman
+              ): bits, value: bits>>,
+            table
+          )
+          False -> match _entry_size(field.name, field.value) > table.capacity || _transient(
+            field.name
+          ) {
+            True -> #(
+              <<encode_integer(name_index, 4, 0):bits, _named(
+                name_index,
+                field.name,
+                huffman
+                ): bits, value: bits>>,
+              table
+            )
+            False -> #(
+              <<encode_integer(name_index, 6, 0x40):bits, _named(
+                name_index,
+                field.name,
+                huffman
+                ): bits, value: bits>>,
+              _insert(table, field.name, field.value)
+            )
+          }
+        }
+      }
+    }
+    index -> #(encode_integer(index, 7, 0x80), table)
+  }
+}
+
+_named(index: Int, name: String, huffman: Bool) -> BitArray {
+  match index {
+    0 -> _literal(name, huffman)
+    _ -> <<>>
+  }
+}
+
+_literal(text: String, huffman: Bool) -> BitArray {
+  let bytes = <<text:utf8>>
+  let size = bit_array.byte_size(bytes)
+  match huffman {
+    True -> {
+      let coded = _huffman_length(bytes, 0)
+      match coded < size {
+        True -> <<encode_integer(coded, 7, 0x80):bits, _huffman_bytes(bytes):bits>>
+        False -> <<encode_integer(size, 7, 0):bits, bytes:bits>>
+      }
+    }
+    False -> <<encode_integer(size, 7, 0):bits, bytes:bits>>
+  }
+}
+
+// The index of a whole match in the dynamic table and of the first entry with
+// the same name; 0 for none.
+_find(
+  entries: List(Entry),
+  name: String,
+  value: String,
+  index: Int
+) -> #(Int, Int) {
+  _find_loop(entries, name, value, index, 0)
+}
+
+_find_loop(
+  entries: List(Entry),
+  name: String,
+  value: String,
+  index: Int,
+  named: Int
+) -> #(Int, Int) {
+  match entries {
+    [] -> #(0, named)
+    [Entry(n, v, _, _), ..rest] -> match n == name {
+      True -> match v == value {
+        True -> #(index, match named {
+          0 -> index
+          _ -> named
+        })
+        False -> _find_loop(rest, name, value, index + 1, match named {
+          0 -> index
+          _ -> named
+        })
+      }
+      False -> _find_loop(rest, name, value, index + 1, named)
+    }
+  }
+}
+
+// --- helpers ------------------------------------------------------------------------------
+
+_mask(prefix: Int) -> Int {
+  match prefix {
+    1 -> 1
+    2 -> 3
+    3 -> 7
+    4 -> 15
+    5 -> 31
+    6 -> 63
+    7 -> 127
+    8 -> 255
+    _ -> panic as "integer prefix must be between 1 and 8 bits"
+  }
+}
+
+// Divisors here are positive constants.
+_quotient(value: Int, divisor: Int) -> Int {
+  let assert Ok(quotient) = int.divide(value, divisor)
+  quotient
+}
+
+_min(a: Int, b: Int) -> Int {
+  match a < b {
+    True -> a
+    False -> b
+  }
+}
+
+_nth(entries: List(Entry), index: Int) -> Option(Entry) {
+  match entries {
+    [entry, ..rest] -> match index {
+      0 -> Some(entry)
+      _ -> _nth(rest, index - 1)
+    }
+    [] -> None
+  }
+}
+
+// Field octets need not be UTF-8. Valid UTF-8 is kept as is; other octets map
+// to the code points of the same value, as the HTTP/1 parser does.
+_text(bytes: BitArray) -> String {
+  match bit_array.to_string(bytes) {
+    Ok(text) -> text
+    Error(_) -> {
+      let assert Ok(text) = bit_array.to_string(_latin1(bytes, <<>>))
+      text
+    }
+  }
+}
+
+_latin1(bytes: BitArray, acc: BitArray) -> BitArray {
+  match bytes {
+    <<c, rest:bytes>> -> match c < 128 {
+      True -> _latin1(rest, <<acc:bits, c>>)
+      False -> _latin1(
+        rest,
+        <<acc:bits, (_quotient(c, 64) + 192), (c % 64 + 128)>>
+      )
+    }
+    _ -> acc
+  }
+}
+
+// --- HTTP/2 field rules, applied as literals are decoded ------------------------------
+
+_field_ok(name: String, value: String) -> Bool {
+  let bytes = <<name:utf8>>
+  let token = match bytes {
+    <<58, rest:bytes>> -> rest
+    _ -> bytes
+  }
+  token != <<>> && _lower_token(token) && _value_ok(<<value:utf8>>) && !_edge(
+    <<value:utf8>>
+  )
+}
+
+_lower_token(bytes: BitArray) -> Bool {
+  match bytes {
+    <<>> -> True
+    <<c, rest:bytes>> -> match (c >= 97 && c <= 122) || (c >= 48 && c <= 57) {
+      True -> _lower_token(rest)
+      False -> match c {
+        33 -> _lower_token(rest)
+        35 -> _lower_token(rest)
+        36 -> _lower_token(rest)
+        37 -> _lower_token(rest)
+        38 -> _lower_token(rest)
+        39 -> _lower_token(rest)
+        42 -> _lower_token(rest)
+        43 -> _lower_token(rest)
+        45 -> _lower_token(rest)
+        46 -> _lower_token(rest)
+        94 -> _lower_token(rest)
+        95 -> _lower_token(rest)
+        96 -> _lower_token(rest)
+        124 -> _lower_token(rest)
+        126 -> _lower_token(rest)
+        _ -> False
+      }
+    }
+    _ -> False
+  }
+}
+
+_value_ok(bytes: BitArray) -> Bool {
+  match bytes {
+    <<>> -> True
+    <<c, rest:bytes>> -> match c == 127 || (c < 32 && c != 9) {
+      True -> False
+      False -> _value_ok(rest)
+    }
+    _ -> False
+  }
+}
+
+_edge(bytes: BitArray) -> Bool {
+  let last = bit_array.byte_size(bytes) - 1
+  match bytes {
+    <<c, _:bytes>> if c == 32 || c == 9 -> True
+    <<_:bytes-size(last), c>> if last >= 0 -> c == 32 || c == 9
+    _ -> False
+  }
+}

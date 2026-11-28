@@ -1,0 +1,2608 @@
+// SPDX-License-Identifier: Apache-2.0
+module server_test
+
+import whiplash/hpack.{Field}
+import whiplash/http2.{Data, Headers, SettingsFrame}
+import whiplash
+import whiplash/socket
+import whiplash/body as stream_body
+import pooka/int as pooka_int
+import whiplash/websocket/route as upgrade
+import whiplash/websocket as ws
+import pooka/http
+import pooka/otp
+import pooka/otp/supervisor
+import pooka/bit_array
+import pooka/file as pooka_file
+import pooka/list
+import pooka/string
+import poke/should
+
+handle(request: http.Request) -> http.Response {
+  match request.path {
+    "/crash" -> panic as "deliberate handler regression"
+    "/hello" -> http.text(200, "Hello, Joe!")
+    "/echo" -> http.Response(200, [], request.body)
+    "/head" -> http.text(200, "a body")
+    "/empty" -> http.Response(204, [], <<"ignored":utf8>>)
+    "/authority" -> http.text(200, request.host)
+    "*" -> http.text(200, "options")
+    "/method" -> match request.method {
+      http.Get -> http.text(200, "GET")
+      _ -> http.text(200, "other")
+    }
+    "/bad-response" -> http.Response(200, [#("x", "a\r\nb: c")], <<>>)
+    _ -> http.text(404, "Missing")
+  }
+}
+
+with_server(settings: whiplash.Options, work: fn(whiplash.Running) -> a) -> a {
+  let running = should.be_ok(whiplash.start(settings, handle))
+  let result = work(running)
+  whiplash.stop(running)
+  result
+}
+
+read_all(client: socket.Socket, acc: List(BitArray)) -> Result(BitArray, String) {
+  match socket.recv(client, 3000) {
+    Ok(bytes) -> read_all(client, [bytes, ..acc])
+    Error("closed") -> Ok(bit_array.concat(list.reverse(acc)))
+    Error(error) -> Error(error)
+  }
+}
+
+exchange(port: Int, text: String) -> Result(String, String) {
+  let client = socket.connect(port)?
+  let _ = socket.send(client, <<text:utf8>>, <<>>)?
+  let response = read_all(client, [])?
+  socket.close(client)
+  match bit_array.to_string(response) {
+    Ok(text) -> Ok(text)
+    Error(_) -> Error("non-UTF-8 response")
+  }
+}
+
+request(port: Int, text: String) -> String {
+  should.be_ok(exchange(port, text))
+}
+
+test "a real socket serves the common typed HTTP handler" {
+  with_server(whiplash.options(0), fn(running) {
+    let response = request(
+      running.port,
+      "GET /hello HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
+    )
+    should.be_true(string.starts_with(response, "HTTP/1.1 200 OK\r\n"))
+    should.be_true(string.ends_with(response, "\r\n\r\nHello, Joe!"))
+    should.be_true(string.contains(response, "content-length: 11\r\n"))
+  })
+}
+
+test "fixed and chunked request bodies reach the handler" {
+  with_server(whiplash.options(0), fn(running) {
+    loop body in [
+      "Content-Length: 3\r\n\r\nabc",
+      "Transfer-Encoding: chunked\r\n\r\n1\r\na\r\n2\r\nbc\r\n0\r\n\r\n"
+    ] {
+      let response = request(
+        running.port,
+        "POST /echo HTTP/1.1\r\nHost: x\r\nConnection: close\r\n" + body
+      )
+      should.be_true(string.ends_with(response, "\r\n\r\nabc"))
+    }
+  })
+}
+
+test "pipelined requests are answered in order on one connection" {
+  with_server(whiplash.options(0), fn(running) {
+    let response = request(
+      running.port,
+      "GET /hello HTTP/1.1\r\nHost: x\r\n\r\nGET /missing HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n"
+    )
+    should.equal(list.length(string.split(response, "HTTP/1.1")), 3)
+    should.be_true(string.contains(response, "Hello, Joe!HTTP/1.1 404"))
+    should.be_true(string.ends_with(response, "Missing"))
+  })
+}
+
+test "HEAD and bodyless responses send no payload" {
+  with_server(whiplash.options(0), fn(running) {
+    let head = request(
+      running.port,
+      "HEAD /head HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n"
+    )
+    should.be_true(string.contains(head, "content-length: 6\r\n"))
+    should.be_true(string.ends_with(head, "\r\n\r\n"))
+    let empty = request(
+      running.port,
+      "GET /empty HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n"
+    )
+    should.be_true(string.starts_with(empty, "HTTP/1.1 204"))
+    should.be_false(string.contains(empty, "content-length"))
+    should.be_true(string.ends_with(empty, "\r\n\r\n"))
+  })
+}
+
+test "framing errors and response injection never reach the wire as valid messages" {
+  with_server(whiplash.options(0), fn(running) {
+    let response = request(
+      running.port,
+      "POST /echo HTTP/1.1\r\nHost: x\r\nContent-Length: 3\r\nTransfer-Encoding: chunked\r\n\r\n"
+    )
+    should.be_true(string.starts_with(response, "HTTP/1.1 400"))
+    let injected = request(
+      running.port,
+      "GET /bad-response HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n"
+    )
+    should.be_true(string.starts_with(injected, "HTTP/1.1 500"))
+    should.be_false(string.contains(injected, "b: c"))
+  })
+}
+
+test "body limits reject declared and streamed oversize payloads" {
+  with_server(whiplash.Options(0, 2, 10, 2, 3000), fn(running) {
+    loop framing in [
+      "Content-Length: 3\r\n\r\nabc",
+      "Transfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n0\r\n\r\n"
+    ] {
+      let response = request(
+        running.port,
+        "POST /echo HTTP/1.1\r\nHost: x\r\nConnection: close\r\n" + framing
+      )
+      should.be_true(string.starts_with(response, "HTTP/1.1 413"))
+    }
+  })
+}
+
+test "a total request deadline closes incomplete input" {
+  with_server(whiplash.Options(0, 1, 10, 100, 100), fn(running) {
+    let response = request(running.port, "GET /hello HTTP/1.1\r\nHost:")
+    should.be_true(string.starts_with(response, "HTTP/1.1 408"))
+  })
+}
+
+test "several clients can work concurrently without sharing request state" {
+  with_server(whiplash.options(0), fn(running) {
+    let replies: otp.Subject(Result(String, String)) = otp.new_subject()
+    loop _ in list.range(0, 20) {
+      let _ = otp.spawn(fn() {
+        otp.send(
+          replies,
+          exchange(
+            running.port,
+            "GET /hello HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n"
+          )
+        )
+      })
+    }
+    loop _ in list.range(0, 20) {
+      let assert Some(answer) = otp.receive(replies, 5000)
+      should.be_true(string.ends_with(should.be_ok(answer), "Hello, Joe!"))
+    }
+  })
+}
+
+test "stop terminates active workers and permits rebinding the same port" {
+  let running = should.be_ok(whiplash.start(whiplash.options(0), handle))
+  let client = should.be_ok(socket.connect(running.port))
+  let _ = should.be_ok(socket.send(client, <<"GET / HTTP/1.1\r\n":utf8>>, <<>>))
+  whiplash.stop(running)
+  let _ = should.be_error(socket.recv(client, 1000))
+  socket.close(client)
+  let second = should.be_ok(
+    whiplash.start(whiplash.options(running.port), handle)
+  )
+  whiplash.stop(second)
+}
+
+test "wire method case, absolute targets, and asterisk targets are preserved" {
+  with_server(whiplash.options(0), fn(running) {
+    let lower = request(
+      running.port,
+      "get /method HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n"
+    )
+    should.be_true(string.ends_with(lower, "other"))
+    let absolute = request(
+      running.port,
+      "GET http://actual.example/authority HTTP/1.1\r\nHost: ignored.example\r\nConnection: close\r\n\r\n"
+    )
+    should.be_true(string.ends_with(absolute, "actual.example"))
+    let star = request(
+      running.port,
+      "OPTIONS * HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n"
+    )
+    should.be_true(string.ends_with(star, "options"))
+  })
+}
+
+test "server limits are checked before opening a socket" {
+  loop settings in [
+    whiplash.Options(-1, 1, 1, 1, 1),
+    whiplash.Options(0, 0, 1, 1, 1),
+    whiplash.Options(0, 1, 0, 1, 1),
+    whiplash.Options(0, 1, 1, -1, 1),
+    whiplash.Options(0, 1, 1, 1, 0)
+  ] {
+    let _ = should.be_error(whiplash.start(settings, handle))
+  }
+}
+
+test "Retry is off unless asked for, and survives a change of address" {
+  should.be_false(whiplash.options(0).retry())
+  let retrying = whiplash.options(0).with_retry()
+  should.be_true(retrying.retry())
+  should.equal(retrying.address(), "127.0.0.1")
+  let moved = retrying.with_address("0.0.0.0")
+  should.be_true(moved.retry())
+  should.equal(moved.address(), "0.0.0.0")
+  should.be_true(whiplash.options(0).with_address("::").with_retry().retry())
+}
+
+test "a server listens on loopback unless given another address" {
+  should.equal(whiplash.options(0).address(), "127.0.0.1")
+  let everywhere = whiplash.Options(0, 1, 10, 100, 3000).with_address("0.0.0.0")
+  should.equal(everywhere.address(), "0.0.0.0")
+  should.equal(everywhere.max_body, 100)
+  with_server(everywhere, fn(running) {
+    let reply = request(
+      running.port,
+      "GET /hello HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n"
+    )
+    should.be_true(string.ends_with(reply, "Hello, Joe!"))
+  })
+  with_server(whiplash.options(0).with_address("::"), fn(running) {
+    should.be_true(running.port > 0)
+  })
+}
+
+test "an address that is not one is refused" {
+  let problem = should.be_error(
+    whiplash.start(whiplash.options(0).with_address("localhost:80"), handle)
+  )
+  should.be_true(string.contains(problem, "invalid address"))
+}
+
+wait_workers(running: whiplash.Running, maximum: Int, deadline: Int) -> Nil {
+  match supervisor.counts(running.tree).active <= maximum {
+    True -> Nil
+    False -> {
+      should.be_true(socket.now() < deadline)
+      otp.sleep(5)
+      wait_workers(running, maximum, deadline)
+    }
+  }
+}
+
+test "connection admission is bounded and completed slots become reusable" {
+  with_server(whiplash.Options(0, 1, 1, 100, 3000), fn(running) {
+    let first = should.be_ok(socket.connect(running.port))
+    let _ = should.be_ok(
+      socket.send(
+        first,
+        <<"GET /hello HTTP/1.1\r\nHost: x\r\n\r\n":utf8>>,
+        <<>>
+      )
+    )
+    let _ = should.be_ok(socket.recv(first, 2000))
+    let second = should.be_ok(socket.connect(running.port))
+    let _ = should.be_ok(
+      socket.send(
+        second,
+        <<"GET /hello HTTP/1.1\r\nHost: x\r\n\r\n":utf8>>,
+        <<>>
+      )
+    )
+    let _ = should.be_error(socket.recv(second, 2000))
+    socket.close(second)
+    socket.close(first)
+    wait_workers(running, 2, socket.now() + 2000)
+    should.be_true(
+      string.ends_with(
+        request(
+          running.port,
+          "GET /hello HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n"
+        ),
+        "Hello, Joe!"
+      )
+    )
+  })
+}
+
+test "a crashing handler closes its connection without losing the listener" {
+  with_server(whiplash.options(0), fn(running) {
+    should.equal(
+      request(
+        running.port,
+        "GET /crash HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n"
+      ),
+      ""
+    )
+    should.be_true(
+      string.ends_with(
+        request(
+          running.port,
+          "GET /hello HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n"
+        ),
+        "Hello, Joe!"
+      )
+    )
+  })
+}
+
+// Read frames until stream `id` ends, and return its response: the status
+// and the body.
+h2_response(
+  client: socket.Socket,
+  id: Int,
+  buffer: BitArray,
+  status: String,
+  body: BitArray
+) -> #(String, BitArray) {
+  let #(status, body, _, _) = h2_response_state(
+    client,
+    id,
+    buffer,
+    status,
+    body,
+    hpack.decoder(4096)
+  )
+  #(status, body)
+}
+
+// HPACK belongs to the connection, not the stream. Carry it into the next
+// response even when a later stream answers before an earlier one.
+h2_response_state(
+  client: socket.Socket,
+  id: Int,
+  buffer: BitArray,
+  status: String,
+  body: BitArray,
+  decoder: hpack.Decoder
+) -> #(String, BitArray, BitArray, hpack.Decoder) {
+  match should.be_ok(http2.decode_frame(buffer, 16384)) {
+    Some(#(frame, rest)) -> match frame {
+      Headers(stream, end, _, block) -> {
+        let #(fields, decoder) = should.be_ok(hpack.decode(decoder, block))
+        match stream == id {
+          False -> h2_response_state(client, id, rest, status, body, decoder)
+          True -> {
+            let assert Some(Field(":status", found, _)) = list.first(fields)
+            match end {
+              True -> #(found, body, rest, decoder)
+              False -> h2_response_state(client, id, rest, found, body, decoder)
+            }
+          }
+        }
+      }
+      Data(stream, end, data) if stream == id -> {
+        let length = bit_array.byte_size(data)
+        let _ = match length > 0 {
+          True -> socket.send(
+            client,
+            bit_array.concat([
+              http2.encode_frame(http2.WindowUpdate(0, length)),
+              http2.encode_frame(http2.WindowUpdate(stream, length))
+            ]),
+            <<>>
+          )
+          False -> Ok(Nil)
+        }
+        match end {
+          True -> #(status, <<body:bits, data:bits>>, rest, decoder)
+          False -> h2_response_state(
+            client,
+            id,
+            rest,
+            status,
+            <<body:bits, data:bits>>,
+            decoder
+          )
+        }
+      }
+      _ -> h2_response_state(client, id, rest, status, body, decoder)
+    }
+    None -> {
+      let more = should.be_ok(socket.recv(client, 3000))
+      h2_response_state(
+        client,
+        id,
+        <<buffer:bits, more:bits>>,
+        status,
+        body,
+        decoder
+      )
+    }
+  }
+}
+
+h2_request(method: String, path: String) -> BitArray {
+  let #(block, _) = hpack.encode(hpack.encoder(4096), [
+    Field(":method", method, False),
+    Field(":scheme", "http", False),
+    Field(":path", path, False),
+    Field(":authority", "localhost", False)
+  ])
+  block
+}
+
+test "HTTP/2 with prior knowledge shares the HTTP/1 port and handler" {
+  with_server(whiplash.options(0), fn(running) {
+    let client = should.be_ok(socket.connect(running.port))
+    let opening = bit_array.concat([
+      http2.preface(),
+      http2.encode_frame(SettingsFrame(False, [])),
+      http2.encode_frame(Headers(1, True, True, h2_request("GET", "/hello")))
+    ])
+    let _ = should.be_ok(socket.send(client, opening, <<>>))
+    should.equal(
+      h2_response(client, 1, <<>>, "", <<>>),
+      #("200", <<"Hello, Joe!":utf8>>)
+    )
+    // A second stream on the same connection carries a request body. Its
+    // header block is encoded by a fresh encoder: dynamic-table references
+    // from the first block would not be valid here.
+    let #(block, _) = hpack.encode(
+      hpack.without_huffman(hpack.encoder(0)),
+      [
+        Field(":method", "POST", False),
+        Field(":scheme", "http", False),
+        Field(":path", "/echo", False),
+        Field(":authority", "localhost", False)
+      ]
+    )
+    let echo = bit_array.concat([
+      http2.encode_frame(Headers(3, False, True, block)),
+      http2.encode_frame(Data(3, False, <<"ping ":utf8>>)),
+      http2.encode_frame(Data(3, True, <<"pong":utf8>>))
+    ])
+    let _ = should.be_ok(socket.send(client, echo, <<>>))
+    should.equal(
+      h2_response(client, 3, <<>>, "", <<>>),
+      #("200", <<"ping pong":utf8>>)
+    )
+    socket.close(client)
+  })
+}
+
+// Keep making useful protocol traffic while the opening SETTINGS deadline
+// passes. This catches an idle timeout accidentally standing in for an ACK
+// timeout: a chatty peer must not be allowed to postpone acknowledgement.
+h2_busy(client: socket.Socket, until: Int, received: BitArray) -> BitArray {
+  match socket.now() >= until {
+    True -> received
+    False -> match socket.send(
+      client,
+      http2.encode_frame(http2.Ping(False, <<0:size(64)>>)),
+      <<>>
+    ) {
+      Error(_) -> received
+      Ok(_) -> match socket.recv(client, 1500) {
+        Error("closed") -> received
+        Error(reason) -> panic as reason
+        Ok(bytes) -> {
+          otp.sleep(20)
+          h2_busy(client, until, <<received:bits, bytes:bits>>)
+        }
+      }
+    }
+  }
+}
+
+h2_has_goaway(bytes: BitArray, code: http2.ErrorCode) -> Bool {
+  match should.be_ok(http2.decode_frame(bytes, 16384)) {
+    None -> False
+    Some(#(http2.Goaway(_, found, _), _)) -> found == code
+    Some(#(_, rest)) -> h2_has_goaway(rest, code)
+  }
+}
+
+test "HTTP/2 SETTINGS must be acknowledged even while PING keeps the socket busy" {
+  with_server(whiplash.Options(0, 1, 10, 1024, 200), fn(running) {
+    let client = should.be_ok(socket.connect(running.port))
+    let _ = should.be_ok(socket.send(
+      client,
+      bit_array.concat([
+        http2.preface(),
+        http2.encode_frame(SettingsFrame(False, []))
+      ]),
+      <<>>
+    ))
+    let started = socket.now()
+    let received = h2_busy(client, started + 2000, <<>>)
+    should.be_true(h2_has_goaway(received, http2.ErrorCode.SettingsTimeout))
+    should.be_true(socket.now() - started < 1500)
+    socket.close(client)
+  })
+}
+
+test "HTTP/2 a partial SETTINGS ACK does not cancel the deadline" {
+  with_server(whiplash.Options(0, 1, 10, 1024, 200), fn(running) {
+    let client = should.be_ok(socket.connect(running.port))
+    let assert <<partial:size(8)-bytes, _:bits>> = http2.encode_frame(
+      SettingsFrame(True, [])
+    )
+    let _ = should.be_ok(socket.send(
+      client,
+      bit_array.concat([
+        http2.preface(),
+        http2.encode_frame(SettingsFrame(False, [])),
+        partial
+      ]),
+      <<>>
+    ))
+    let received = should.be_ok(read_all(client, []))
+    should.be_true(h2_has_goaway(received, http2.ErrorCode.SettingsTimeout))
+    socket.close(client)
+  })
+}
+
+test "HTTP/2 a valid ACK cancels its deadline while later traffic continues" {
+  with_server(whiplash.Options(0, 1, 10, 1024, 200), fn(running) {
+    let client = should.be_ok(socket.connect(running.port))
+    let _ = should.be_ok(socket.send(
+      client,
+      bit_array.concat([
+        http2.preface(),
+        http2.encode_frame(SettingsFrame(False, [])),
+        http2.encode_frame(SettingsFrame(True, []))
+      ]),
+      <<>>
+    ))
+    let received = h2_busy(client, socket.now() + 500, <<>>)
+    should.be_false(h2_has_goaway(received, http2.ErrorCode.SettingsTimeout))
+    let _ = should.be_ok(socket.send(
+      client,
+      http2.encode_frame(Headers(1, True, True, h2_request("GET", "/hello"))),
+      <<>>
+    ))
+    should.equal(
+      h2_response(client, 1, <<>>, "", <<>>),
+      #("200", <<"Hello, Joe!":utf8>>)
+    )
+    socket.close(client)
+  })
+}
+
+with_handler(
+  settings: whiplash.Options,
+  handle: fn(http.Request) -> http.Response,
+  work: fn(whiplash.Running) -> a
+) -> a {
+  let running = should.be_ok(whiplash.start(settings, handle))
+  let answer = work(running)
+  whiplash.stop(running)
+  answer
+}
+
+h2_open(port: Int, acknowledge: Bool) -> socket.Socket {
+  let client = should.be_ok(socket.connect(port))
+  let ack = match acknowledge {
+    True -> http2.encode_frame(SettingsFrame(True, []))
+    False -> <<>>
+  }
+  let _ = should.be_ok(socket.send(
+    client,
+    bit_array.concat([
+      http2.preface(),
+      http2.encode_frame(SettingsFrame(False, [])),
+      ack
+    ]),
+    <<>>
+  ))
+  client
+}
+
+h2_get(client: socket.Socket, stream: Int, path: String) -> Nil {
+  let _ = should.be_ok(socket.send(
+    client,
+    http2.encode_frame(Headers(stream, True, True, h2_request("GET", path))),
+    <<>>
+  ))
+  Nil
+}
+
+h2_frame(client: socket.Socket, bytes: BitArray) -> #(http2.Frame, BitArray) {
+  match should.be_ok(http2.decode_frame(bytes, 16384)) {
+    Some(pair) -> pair
+    None -> {
+      let more = should.be_ok(socket.recv(client, 2000))
+      h2_frame(client, <<bytes:bits, more:bits>>)
+    }
+  }
+}
+
+h2_reset(client: socket.Socket, stream: Int, bytes: BitArray) -> #(
+  http2.ErrorCode,
+  BitArray
+) {
+  let #(frame, rest) = h2_frame(client, bytes)
+  match frame {
+    http2.RstStream(found, code) if found == stream -> #(code, rest)
+    _ -> h2_reset(client, stream, rest)
+  }
+}
+
+h2_ping(client: socket.Socket, bytes: BitArray) -> BitArray {
+  let #(frame, rest) = h2_frame(client, bytes)
+  match frame {
+    http2.Ping(True, _) -> rest
+    _ -> h2_ping(client, rest)
+  }
+}
+
+// The handler hands its own gate to the test. There is no timing guess about
+// whether it has begun, and no polling sleep to make a race appear reliable.
+blocked(started: otp.Subject(#(Pid, otp.Subject(Nil))), request: http.Request) -> http.Response {
+  match request.path {
+    "/slow" -> {
+      let gate: otp.Subject(Nil) = otp.new_subject()
+      otp.send(started, #(otp.me(), gate))
+      let _ = otp.receive(gate, 10000)
+      http.text(200, "slow")
+    }
+    _ -> handle(request)
+  }
+}
+
+test "HTTP/2 a waiting handler does not block PING or another stream" {
+  let started: otp.Subject(#(Pid, otp.Subject(Nil))) = otp.new_subject()
+  with_handler(
+    whiplash.options(0),
+    fn(request) { blocked(started, request) },
+    fn(running) {
+      let client = h2_open(running.port, True)
+      h2_get(client, 1, "/slow")
+      let assert Some(#(_, gate)) = otp.receive(started, 2000)
+      let _ = should.be_ok(
+        socket.send(
+          client,
+          http2.encode_frame(http2.Ping(False, <<42:size(64)>>)),
+          <<>>
+        )
+      )
+      let rest = h2_ping(client, <<>>)
+      h2_get(client, 3, "/hello")
+      let #(status, body, rest, decoder) = h2_response_state(
+        client,
+        3,
+        rest,
+        "",
+        <<>>,
+        hpack.decoder(4096)
+      )
+      should.equal(#(status, body), #("200", <<"Hello, Joe!":utf8>>))
+      otp.send(gate, Nil)
+      let #(status, body, _, _) = h2_response_state(
+        client,
+        1,
+        rest,
+        "",
+        <<>>,
+        decoder
+      )
+      should.equal(#(status, body), #("200", <<"slow":utf8>>))
+      socket.close(client)
+    }
+  )
+}
+
+test "HTTP/2 a crashed handler resets its stream and leaves its connection usable" {
+  with_server(whiplash.options(0), fn(running) {
+    let client = h2_open(running.port, True)
+    h2_get(client, 1, "/crash")
+    let #(code, rest) = h2_reset(client, 1, <<>>)
+    should.equal(code, http2.ErrorCode.InternalError)
+    h2_get(client, 3, "/hello")
+    should.equal(
+      h2_response(client, 3, rest, "", <<>>),
+      #("200", <<"Hello, Joe!":utf8>>)
+    )
+    socket.close(client)
+  })
+}
+
+test "HTTP/2 RST_STREAM cancels its handler without closing another stream" {
+  let started: otp.Subject(#(Pid, otp.Subject(Nil))) = otp.new_subject()
+  with_handler(
+    whiplash.options(0),
+    fn(request) { blocked(started, request) },
+    fn(running) {
+      let client = h2_open(running.port, True)
+      h2_get(client, 1, "/slow")
+      let assert Some(#(pid, _)) = otp.receive(started, 2000)
+      let watch = otp.monitor(pid)
+      let _ = should.be_ok(
+        socket.send(
+          client,
+          http2.encode_frame(http2.RstStream(1, http2.ErrorCode.Cancel)),
+          <<>>
+        )
+      )
+      let _ = should.be_some(otp.wait_down(watch, 2000))
+      h2_get(client, 3, "/hello")
+      should.equal(
+        h2_response(client, 3, <<>>, "", <<>>),
+        #("200", <<"Hello, Joe!":utf8>>)
+      )
+      socket.close(client)
+    }
+  )
+}
+
+test "HTTP/2 disconnect and supervisor shutdown cancel waiting handlers" {
+  loop shutdown in [False, True] {
+    let started: otp.Subject(#(Pid, otp.Subject(Nil))) = otp.new_subject()
+    let running = should.be_ok(whiplash.start(whiplash.options(0), fn(request) {
+      blocked(started, request)
+    }))
+    let client = h2_open(running.port, True)
+    h2_get(client, 1, "/slow")
+    let assert Some(#(pid, _)) = otp.receive(started, 2000)
+    let watch = otp.monitor(pid)
+    match shutdown {
+      True -> whiplash.stop(running)
+      False -> socket.close(client)
+    }
+    let _ = should.be_some(otp.wait_down(watch, 2000))
+    should.be_false(otp.is_alive(pid))
+    socket.close(client)
+    whiplash.stop(running)
+  }
+}
+
+test "HTTP/2 a handler deadline cancels only its stream" {
+  let started: otp.Subject(#(Pid, otp.Subject(Nil))) = otp.new_subject()
+  with_handler(
+    whiplash.Options(0, 1, 10, 1024, 300),
+    fn(request) { blocked(started, request) },
+    fn(running) {
+      let client = h2_open(running.port, True)
+      h2_get(client, 1, "/slow")
+      let assert Some(#(pid, _)) = otp.receive(started, 2000)
+      let watch = otp.monitor(pid)
+      let #(code, rest) = h2_reset(client, 1, <<>>)
+      should.equal(code, http2.ErrorCode.Cancel)
+      let _ = should.be_some(otp.wait_down(watch, 2000))
+      h2_get(client, 3, "/hello")
+      should.equal(
+        h2_response(client, 3, rest, "", <<>>),
+        #("200", <<"Hello, Joe!":utf8>>)
+      )
+      socket.close(client)
+    }
+  )
+}
+
+test "HTTP/2 SETTINGS expiry is enforced while an application handler waits" {
+  let started: otp.Subject(#(Pid, otp.Subject(Nil))) = otp.new_subject()
+  with_handler(
+    whiplash.Options(0, 1, 10, 1024, 300),
+    fn(request) { blocked(started, request) },
+    fn(running) {
+      let client = h2_open(running.port, False)
+      h2_get(client, 1, "/slow")
+      let assert Some(#(pid, _)) = otp.receive(started, 2000)
+      let watch = otp.monitor(pid)
+      let received = should.be_ok(read_all(client, []))
+      should.be_true(h2_has_goaway(received, http2.ErrorCode.SettingsTimeout))
+      let _ = should.be_some(otp.wait_down(watch, 2000))
+      socket.close(client)
+    }
+  )
+}
+
+test "HTTP/2 never starts more handlers than its advertised stream limit" {
+  let started: otp.Subject(#(Pid, otp.Subject(Nil))) = otp.new_subject()
+  with_handler(
+    whiplash.options(0),
+    fn(request) { blocked(started, request) },
+    fn(running) {
+      let client = h2_open(running.port, True)
+      let requests = list.map(list.range(0, 101), fn(index) {
+        http2.encode_frame(
+          Headers(index * 2 + 1, True, True, h2_request("GET", "/slow"))
+        )
+      })
+      let _ = should.be_ok(
+        socket.send(client, bit_array.concat(requests), <<>>)
+      )
+      let workers = list.map(list.range(0, 100), fn(_) {
+        let assert Some(#(pid, _)) = otp.receive(started, 2000)
+        #(pid, otp.monitor(pid))
+      })
+      let #(code, _) = h2_reset(client, 201, <<>>)
+      should.equal(code, http2.ErrorCode.RefusedStream)
+      should.equal(otp.receive(started, 30), None)
+      socket.close(client)
+      loop #(pid, watch) in workers {
+        let _ = should.be_some(otp.wait_down(watch, 2000))
+        should.be_false(otp.is_alive(pid))
+      }
+    }
+  )
+}
+
+with_tls(
+  handle: fn(http.Request) -> http.Response,
+  work: fn(whiplash.Running) -> a
+) -> a {
+  let tls = whiplash.Tls(
+    "test/support/localhost.pem",
+    "test/support/localhost-key.pem"
+  )
+  let running = should.be_ok(
+    whiplash.start_tls(whiplash.options(0), tls, handle)
+  )
+  let result = work(running)
+  whiplash.stop(running)
+  result
+}
+
+test "TLS verifies the certificate and ALPN selects HTTP/1.1 with a secure request" {
+  with_tls(fn(request) { http.text(200, request.scheme) }, fn(running) {
+    let client = should.be_ok(
+      socket.connect_tls(running.port, "test/support/ca.pem", ["http/1.1"])
+    )
+    should.equal(socket.negotiated(client), Some("http/1.1"))
+    let _ = should.be_ok(
+      socket.send(
+        client,
+        <<"GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n":utf8>>,
+        <<>>
+      )
+    )
+    let bytes = should.be_ok(read_all(client, []))
+    let response = should.be_ok(bit_array.to_string(bytes))
+    should.be_true(string.ends_with(response, "\r\n\r\nhttps"))
+    socket.close(client)
+  })
+}
+
+test "TLS responses advertise HTTP/3 on the same port, unless the handler set Alt-Svc" {
+  let handle = fn(request: http.Request) {
+    match request.path {
+      "/own" -> http.Response(200, [#("Alt-Svc", "clear")], <<>>)
+      _ -> http.text(200, "ok")
+    }
+  }
+  with_tls(handle, fn(running) {
+    let get = fn(path: String) {
+      let client = should.be_ok(
+        socket.connect_tls(running.port, "test/support/ca.pem", ["http/1.1"])
+      )
+      let _ = should.be_ok(
+        socket.send(
+          client,
+          <<"GET ":utf8, path:utf8, " HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n":utf8>>,
+          <<>>
+        )
+      )
+      let response = should.be_ok(
+        bit_array.to_string(should.be_ok(read_all(client, [])))
+      )
+      socket.close(client)
+      string.lowercase(response)
+    }
+    should.be_true(
+      string.contains(
+        get("/"),
+        "alt-svc: h3=\":" + pooka_int.to_string(running.port) + "\"; ma=86400\r\n"
+      )
+    )
+    let own = get("/own")
+    should.be_true(string.contains(own, "alt-svc: clear\r\n"))
+    should.be_false(string.contains(own, "h3="))
+  })
+}
+
+test "TLS ALPN prefers HTTP/2 and shares the common application handler" {
+  with_tls(handle, fn(running) {
+    let client = should.be_ok(
+      socket.connect_tls(
+        running.port,
+        "test/support/ca.pem",
+        ["http/1.1", "h2"]
+      )
+    )
+    should.equal(socket.negotiated(client), Some("h2"))
+    let _ = should.be_ok(socket.send(
+      client,
+      bit_array.concat([
+        http2.preface(),
+        http2.encode_frame(SettingsFrame(False, [])),
+        http2.encode_frame(SettingsFrame(True, [])),
+        http2.encode_frame(Headers(1, True, True, h2_request("GET", "/hello")))
+      ]),
+      <<>>
+    ))
+    should.equal(
+      h2_response(client, 1, <<>>, "", <<>>),
+      #("200", <<"Hello, Joe!":utf8>>)
+    )
+    socket.close(client)
+  })
+}
+
+test "TLS without ALPN defaults to HTTP/1.1" {
+  with_tls(handle, fn(running) {
+    let client = should.be_ok(
+      socket.connect_tls(running.port, "test/support/ca.pem", [])
+    )
+    should.equal(socket.negotiated(client), Some("http/1.1"))
+    let _ = should.be_ok(
+      socket.send(
+        client,
+        <<"GET /hello HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n":utf8>>,
+        <<>>
+      )
+    )
+    let response = should.be_ok(
+      bit_array.to_string(should.be_ok(read_all(client, [])))
+    )
+    should.be_true(string.ends_with(response, "Hello, Joe!"))
+    socket.close(client)
+  })
+}
+
+test "TLS rejects an untrusted certificate and a later client still connects" {
+  with_tls(handle, fn(running) {
+    let _ = should.be_error(
+      socket.connect_tls(
+        running.port,
+        "test/support/other-ca.pem",
+        ["http/1.1"]
+      )
+    )
+    let client = should.be_ok(
+      socket.connect_tls(running.port, "test/support/ca.pem", ["http/1.1"])
+    )
+    socket.close(client)
+  })
+}
+
+test "a failed TLS handshake does not restart the listener or other connections" {
+  with_tls(handle, fn(running) {
+    let existing = should.be_ok(
+      socket.connect_tls(running.port, "test/support/ca.pem", ["http/1.1"])
+    )
+    let invalid = should.be_ok(socket.connect(running.port))
+    let _ = should.be_ok(
+      socket.send(
+        invalid,
+        <<"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n":utf8>>,
+        <<>>
+      )
+    )
+    let _ = read_all(invalid, [])
+    socket.close(invalid)
+    let _ = should.be_ok(
+      socket.send(
+        existing,
+        <<"GET /hello HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n":utf8>>,
+        <<>>
+      )
+    )
+    let response = should.be_ok(
+      bit_array.to_string(should.be_ok(read_all(existing, [])))
+    )
+    should.be_true(string.ends_with(response, "Hello, Joe!"))
+    socket.close(existing)
+  })
+}
+
+test "an HTTP/1 request cannot switch a TLS connection negotiated as h2" {
+  with_tls(handle, fn(running) {
+    let client = should.be_ok(
+      socket.connect_tls(running.port, "test/support/ca.pem", ["h2"])
+    )
+    let _ = should.be_ok(
+      socket.send(
+        client,
+        <<"GET /hello HTTP/1.1\r\nHost: localhost\r\n\r\n":utf8>>,
+        <<>>
+      )
+    )
+    should.equal(should.be_ok(read_all(client, [])), <<>>)
+    socket.close(client)
+  })
+}
+
+test "TLS startup with missing certificate files returns an error" {
+  let tls = whiplash.Tls(
+    "test/support/missing.pem",
+    "test/support/missing-key.pem"
+  )
+  let _ = should.be_error(whiplash.start_tls(whiplash.options(0), tls, handle))
+}
+
+ws_headers(extra: String) -> BitArray {
+  <<(
+    "GET /chat HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n" + extra + "\r\n"
+    ): utf8>>
+}
+
+ws_head(client: socket.Socket, bytes: BitArray, cursor: Int) -> #(
+  String,
+  BitArray
+) {
+  match bytes {
+    <<head:size(cursor)-bytes, "\r\n\r\n":utf8, rest:bytes>> -> #(
+      should.be_ok(bit_array.to_string(head)),
+      rest
+    )
+    _ -> match cursor + 4 <= bit_array.byte_size(bytes) {
+      True -> ws_head(client, bytes, cursor + 1)
+      False -> {
+        let more = should.be_ok(socket.recv(client, 2000))
+        ws_head(client, <<bytes:bits, more:bits>>, cursor)
+      }
+    }
+  }
+}
+
+ws_messages(client: socket.Socket, reader: ws.Reader, bytes: BitArray) -> #(
+  List(ws.Message),
+  ws.Reader
+) {
+  let #(messages, reader) = should.be_ok(ws.feed(reader, bytes))
+  match messages {
+    [] -> ws_messages(client, reader, should.be_ok(socket.recv(client, 2000)))
+    _ -> #(messages, reader)
+  }
+}
+
+ws_application(compression: Bool, protocol: Option(String)) -> whiplash.Application {
+  whiplash.Application(handle, fn(request) {
+    match request.path {
+      "/chat" -> Some(upgrade.Route(
+        fn(message) {
+          match message {
+            ws.TextMessage(_) -> [message]
+            ws.BinaryMessage(_) -> [message]
+            _ -> []
+          }
+        },
+        protocol,
+        compression
+      ))
+      _ -> None
+    }
+  })
+}
+
+with_ws(
+  compression: Bool,
+  protocol: Option(String),
+  work: fn(whiplash.Running) -> a
+) -> a {
+  let running = should.be_ok(
+    whiplash.start_application(
+      whiplash.options(0),
+      ws_application(compression, protocol)
+    )
+  )
+  let answer = work(running)
+  whiplash.stop(running)
+  answer
+}
+
+test "WebSocket upgrade preserves a first frame coalesced with the HTTP head" {
+  with_ws(False, None, fn(running) {
+    let client = should.be_ok(socket.connect(running.port))
+    let frame = ws.encode_frame(
+      ws.Frame(True, False, ws.Opcode.Text, <<"hello":utf8>>),
+      Some(<<1, 2, 3, 4>>)
+    )
+    let _ = should.be_ok(socket.send(client, ws_headers(""), frame))
+    let #(head, rest) = ws_head(client, <<>>, 0)
+    should.be_true(string.starts_with(head, "HTTP/1.1 101 Switching Protocols"))
+    should.be_true(
+      string.contains(
+        head,
+        "sec-websocket-accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
+      )
+    )
+    let #(messages, _) = ws_messages(
+      client,
+      ws.reader(ws.Role.Client, 1024),
+      rest
+    )
+    should.equal(messages, [ws.TextMessage("hello")])
+    socket.close(client)
+  })
+}
+
+test "WebSocket sends PONG automatically and completes the close handshake" {
+  with_ws(False, None, fn(running) {
+    let client = should.be_ok(socket.connect(running.port))
+    let _ = should.be_ok(socket.send(client, ws_headers(""), <<>>))
+    let #(_, rest) = ws_head(client, <<>>, 0)
+    let writer = ws.writer(ws.Role.Client, None)
+    let #(ping, writer) = should.be_ok(
+      ws.write(writer, ws.PingMessage(<<1, 2, 3>>), Some(<<3, 5, 7, 9>>))
+    )
+    let _ = should.be_ok(socket.send(client, ping, <<>>))
+    let #(messages, reader) = ws_messages(
+      client,
+      ws.reader(ws.Role.Client, 1024),
+      rest
+    )
+    should.equal(messages, [ws.PongMessage(<<1, 2, 3>>)])
+    let #(close, _) = should.be_ok(
+      ws.write(writer, ws.CloseMessage(Some(1000), "bye"), Some(<<2, 4, 6, 8>>))
+    )
+    let _ = should.be_ok(socket.send(client, close, <<>>))
+    let #(messages, _) = ws_messages(client, reader, <<>>)
+    should.equal(messages, [ws.CloseMessage(Some(1000), "bye")])
+    let _ = should.be_error(socket.recv(client, 2000))
+    socket.close(client)
+  })
+}
+
+test "a quiet WebSocket conversation hibernates and still answers, then closes" {
+  with_ws(False, None, fn(running) {
+    let client = should.be_ok(socket.connect(running.port))
+    let _ = should.be_ok(socket.send(client, ws_headers(""), <<>>))
+    let #(_, rest) = ws_head(client, <<>>, 0)
+    // Past the two quiet seconds after which the conversation hibernates.
+    otp.sleep(2300)
+    let writer = ws.writer(ws.Role.Client, None)
+    let #(ping, writer) = should.be_ok(
+      ws.write(writer, ws.PingMessage(<<4, 2>>), Some(<<3, 5, 7, 9>>))
+    )
+    let _ = should.be_ok(socket.send(client, ping, <<>>))
+    let #(messages, reader) = ws_messages(
+      client,
+      ws.reader(ws.Role.Client, 1024),
+      rest
+    )
+    should.equal(messages, [ws.PongMessage(<<4, 2>>)])
+    let #(close, _) = should.be_ok(
+      ws.write(writer, ws.CloseMessage(Some(1000), "bye"), Some(<<2, 4, 6, 8>>))
+    )
+    let _ = should.be_ok(socket.send(client, close, <<>>))
+    let #(messages, _) = ws_messages(client, reader, <<>>)
+    should.equal(messages, [ws.CloseMessage(Some(1000), "bye")])
+    // The conversation closes the socket itself when it ends.
+    let _ = should.be_error(socket.recv(client, 2000))
+    socket.close(client)
+  })
+}
+
+test "WebSocket negotiates a subprotocol and deflate with context takeover" {
+  with_ws(True, Some("chat"), fn(running) {
+    let client = should.be_ok(socket.connect(running.port))
+    let _ = should.be_ok(
+      socket.send(
+        client,
+        ws_headers(
+          "Sec-WebSocket-Protocol: chat, other\r\nSec-WebSocket-Extensions: permessage-deflate\r\n"
+        ),
+        <<>>
+      )
+    )
+    let #(head, rest) = ws_head(client, <<>>, 0)
+    should.be_true(string.contains(head, "sec-websocket-protocol: chat"))
+    should.be_true(
+      string.contains(head, "sec-websocket-extensions: permessage-deflate")
+    )
+    let config = ws.Deflate(False, False, 15, 15)
+    let writer = ws.writer(ws.Role.Client, Some(config))
+    let reader = ws.with_deflate(ws.reader(ws.Role.Client, 1024), config)
+    let #(first, writer) = should.be_ok(
+      ws.write(
+        writer,
+        ws.TextMessage("a repeated small hello"),
+        Some(<<1, 4, 2, 8>>)
+      )
+    )
+    let _ = should.be_ok(socket.send(client, first, <<>>))
+    let #(messages, reader) = ws_messages(client, reader, rest)
+    should.equal(messages, [ws.TextMessage("a repeated small hello")])
+    let #(second, _) = should.be_ok(
+      ws.write(
+        writer,
+        ws.TextMessage("a repeated small hello"),
+        Some(<<3, 7, 5, 9>>)
+      )
+    )
+    let _ = should.be_ok(socket.send(client, second, <<>>))
+    let #(messages, _) = ws_messages(client, reader, <<>>)
+    should.equal(messages, [ws.TextMessage("a repeated small hello")])
+    socket.close(client)
+  })
+}
+
+test "WebSocket refuses unoffered subprotocols and unmasked frames" {
+  with_ws(False, Some("chat"), fn(running) {
+    let client = should.be_ok(socket.connect(running.port))
+    let _ = should.be_ok(socket.send(client, ws_headers(""), <<>>))
+    let response = should.be_ok(
+      bit_array.to_string(should.be_ok(read_all(client, [])))
+    )
+    should.be_true(string.starts_with(response, "HTTP/1.1 400"))
+    socket.close(client)
+  })
+  with_ws(False, None, fn(running) {
+    let client = should.be_ok(socket.connect(running.port))
+    let _ = should.be_ok(socket.send(client, ws_headers(""), <<>>))
+    let #(_, rest) = ws_head(client, <<>>, 0)
+    let _ = should.be_ok(socket.send(client, ws.text("unmasked"), <<>>))
+    let #(messages, _) = ws_messages(
+      client,
+      ws.reader(ws.Role.Client, 1024),
+      rest
+    )
+    let assert [ws.CloseMessage(Some(code), _)] = messages
+    should.equal(code, 1002)
+    socket.close(client)
+  })
+}
+
+test "WebSocket over verified TLS shares shutdown and socket ownership" {
+  let tls = whiplash.Tls(
+    "test/support/localhost.pem",
+    "test/support/localhost-key.pem"
+  )
+  let running = should.be_ok(
+    whiplash.start_tls_application(
+      whiplash.options(0),
+      tls,
+      ws_application(False, None)
+    )
+  )
+  let client = should.be_ok(
+    socket.connect_tls(running.port, "test/support/ca.pem", ["http/1.1"])
+  )
+  let _ = should.be_ok(socket.send(client, ws_headers(""), <<>>))
+  let #(_, rest) = ws_head(client, <<>>, 0)
+  let frame = ws.encode_frame(
+    ws.Frame(True, False, ws.Opcode.Binary, <<0, 255, 42>>),
+    Some(<<1, 2, 3, 4>>)
+  )
+  let _ = should.be_ok(socket.send(client, frame, <<>>))
+  let #(messages, _) = ws_messages(
+    client,
+    ws.reader(ws.Role.Client, 1024),
+    rest
+  )
+  should.equal(messages, [ws.BinaryMessage(<<0, 255, 42>>)])
+  whiplash.stop(running)
+  let _ = should.be_error(socket.recv(client, 2000))
+  socket.close(client)
+}
+
+with_streaming(
+  routes: fn(http.Request) -> Option(stream_body.Stream),
+  work: fn(whiplash.Running) -> a
+) -> a {
+  let app = whiplash.Application(handle, fn(_) { None }).with_streaming(routes)
+  let running = should.be_ok(
+    whiplash.start_application(whiplash.options(0), app)
+  )
+  let answer = work(running)
+  whiplash.stop(running)
+  answer
+}
+
+test "HTTP/2 streams generated chunks with a checked Content-Length" {
+  with_streaming(
+    fn(_) {
+      Some(
+        stream_body.chunks(
+          200,
+          [#("Content-Length", "9")],
+          [<<"one":utf8>>, <<"two":utf8>>, <<"end":utf8>>]
+        )
+      )
+    },
+    fn(running) {
+      let client = h2_open(running.port, True)
+      h2_get(client, 1, "/stream")
+      should.equal(
+        h2_response(client, 1, <<>>, "", <<>>),
+        #("200", <<"onetwoend":utf8>>)
+      )
+      socket.close(client)
+    }
+  )
+}
+
+test "HTTP/2 streams without Content-Length end with END_STREAM" {
+  with_streaming(
+    fn(_) { Some(stream_body.chunks(200, [], [<<"one":utf8>>, <<"two":utf8>>])) },
+    fn(running) {
+      let client = h2_open(running.port, True)
+      h2_get(client, 1, "/stream")
+      should.equal(
+        h2_response(client, 1, <<>>, "", <<>>),
+        #("200", <<"onetwo":utf8>>)
+      )
+      socket.close(client)
+    }
+  )
+}
+
+test "HTTP/2 HEAD and bodyless streams never invoke the body producer" {
+  loop status in [200, 204, 304] {
+    with_streaming(
+      fn(_) {
+        Some(stream_body.Stream(status, [], fn(_) {
+          panic as "body producer must not run"
+        }))
+      },
+      fn(running) {
+        let client = h2_open(running.port, True)
+        let method = match status {
+          200 -> "HEAD"
+          _ -> "GET"
+        }
+        let _ = should.be_ok(
+          socket.send(
+            client,
+            http2.encode_frame(
+              Headers(1, True, True, h2_request(method, "/stream"))
+            ),
+            <<>>
+          )
+        )
+        should.equal(
+          h2_response(client, 1, <<>>, "", <<>>),
+          #(pooka_int.to_string(status), <<>>)
+        )
+        socket.close(client)
+      }
+    )
+  }
+}
+
+test "HTTP/2 streaming bodies cannot exceed or fall short of Content-Length" {
+  loop length in [2, 4] {
+    with_streaming(
+      fn(_) {
+        Some(
+          stream_body.chunks(
+            200,
+            [#("content-length", pooka_int.to_string(length))],
+            [<<"one":utf8>>]
+          )
+        )
+      },
+      fn(running) {
+        let client = h2_open(running.port, True)
+        h2_get(client, 1, "/stream")
+        should.equal(h2_reset(client, 1, <<>>).0, http2.ErrorCode.InternalError)
+        socket.close(client)
+      }
+    )
+  }
+}
+
+h2_headers_only(client: socket.Socket, bytes: BitArray) -> BitArray {
+  let #(frame, rest) = h2_frame(client, bytes)
+  match frame {
+    Headers(1, _, _, _) -> rest
+    _ -> h2_headers_only(client, rest)
+  }
+}
+
+test "HTTP/2 backpressure waits for peer credit without blocking PING" {
+  let progress: otp.Subject(Int) = otp.new_subject()
+  with_streaming(
+    fn(_) {
+      Some(stream_body.Stream(200, [], fn(output) {
+        let _ = output.send(<<"one":utf8>>)?
+        otp.send(progress, 1)
+        let _ = output.send(<<"two":utf8>>)?
+        otp.send(progress, 2)
+        Ok(Nil)
+      }))
+    },
+    fn(running) {
+      let client = should.be_ok(socket.connect(running.port))
+      let _ = should.be_ok(socket.send(
+        client,
+        bit_array.concat([
+          http2.preface(),
+          http2.encode_frame(SettingsFrame(False, [http2.Setting(4, 0)])),
+          http2.encode_frame(SettingsFrame(True, [])),
+          http2.encode_frame(
+            Headers(1, True, True, h2_request("GET", "/stream"))
+          )
+        ]),
+        <<>>
+      ))
+      let rest = h2_headers_only(client, <<>>)
+      should.equal(otp.receive(progress, 30), None)
+      let _ = should.be_ok(
+        socket.send(
+          client,
+          http2.encode_frame(http2.Ping(False, <<0:size(64)>>)),
+          <<>>
+        )
+      )
+      let rest = h2_ping(client, rest)
+      let _ = should.be_ok(
+        socket.send(client, http2.encode_frame(http2.WindowUpdate(1, 3)), <<>>)
+      )
+      should.equal(otp.receive(progress, 2000), Some(1))
+      should.equal(otp.receive(progress, 30), None)
+      let _ = should.be_ok(
+        socket.send(client, http2.encode_frame(http2.WindowUpdate(1, 3)), <<>>)
+      )
+      should.equal(otp.receive(progress, 2000), Some(2))
+      should.equal(
+        h2_response(client, 1, rest, "200", <<>>),
+        #("200", <<"onetwo":utf8>>)
+      )
+      socket.close(client)
+    }
+  )
+}
+
+test "HTTP/1 uses chunked framing for a stream without a declared length" {
+  with_streaming(
+    fn(_) { Some(stream_body.chunks(200, [], [<<"one":utf8>>, <<"two":utf8>>])) },
+    fn(running) {
+      let response = request(
+        running.port,
+        "GET /stream HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
+      )
+      should.be_true(
+        string.contains(response, "transfer-encoding: chunked\r\n")
+      )
+      should.be_true(
+        string.ends_with(response, "\r\n\r\n3\r\none\r\n3\r\ntwo\r\n0\r\n\r\n")
+      )
+    }
+  )
+}
+
+test "HTTP/1 known-length streams and normal requests pipeline in order" {
+  with_streaming(
+    fn(request) {
+      match request.path {
+        "/stream" -> Some(
+          stream_body.chunks(
+            200,
+            [#("content-length", "6")],
+            [<<"one":utf8>>, <<"two":utf8>>]
+          )
+        )
+        _ -> None
+      }
+    },
+    fn(running) {
+      let response = request(
+        running.port,
+        "GET /stream HTTP/1.1\r\nHost: localhost\r\n\r\nGET /hello HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
+      )
+      should.be_true(string.contains(response, "\r\n\r\nonetwoHTTP/1.1 200"))
+      should.be_true(string.ends_with(response, "Hello, Joe!"))
+      should.be_false(string.contains(response, "transfer-encoding"))
+    }
+  )
+}
+
+test "HTTP/1 keeps requests arriving while the producer is waiting" {
+  let started: otp.Subject(otp.Subject(Nil)) = otp.new_subject()
+  let routes = fn(request: http.Request) {
+    match request.path {
+      "/stream" -> Some(
+        stream_body.Stream(200, [#("content-length", "6")], fn(output) {
+          let _ = output.send(<<"one":utf8>>)?
+          let gate: otp.Subject(Nil) = otp.new_subject()
+          otp.send(started, gate)
+          let _ = otp.receive(gate, 2000)
+          output.send(<<"two":utf8>>)
+        })
+      )
+      _ -> None
+    }
+  }
+  with_streaming(routes, fn(running) {
+    let client = should.be_ok(socket.connect(running.port))
+    let _ = should.be_ok(
+      socket.send(
+        client,
+        <<"GET /stream HTTP/1.1\r\nHost: localhost\r\n\r\n":utf8>>,
+        <<>>
+      )
+    )
+    let assert Some(gate) = otp.receive(started, 2000)
+    let _ = should.be_ok(
+      socket.send(
+        client,
+        <<"GET /hello HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n":utf8>>,
+        <<>>
+      )
+    )
+    otp.send(gate, Nil)
+    let response = should.be_ok(
+      bit_array.to_string(should.be_ok(read_all(client, [])))
+    )
+    should.be_true(string.contains(response, "\r\n\r\nonetwoHTTP/1.1 200"))
+    should.be_true(string.ends_with(response, "Hello, Joe!"))
+    socket.close(client)
+  })
+}
+
+test "HTTP/1.0 closes to delimit streams with no declared length" {
+  with_streaming(
+    fn(_) { Some(stream_body.chunks(200, [], [<<"one":utf8>>, <<"two":utf8>>])) },
+    fn(running) {
+      let response = request(running.port, "GET / HTTP/1.0\r\n\r\n")
+      should.be_true(string.starts_with(response, "HTTP/1.0 200"))
+      should.be_false(string.contains(response, "transfer-encoding"))
+      should.be_true(string.ends_with(response, "\r\n\r\nonetwo"))
+    }
+  )
+}
+
+test "HTTP/1 stream lengths cannot emit too many or too few bytes" {
+  loop length in [2, 4] {
+    with_streaming(
+      fn(_) {
+        Some(
+          stream_body.chunks(
+            200,
+            [#("content-length", pooka_int.to_string(length))],
+            [<<"one":utf8>>]
+          )
+        )
+      },
+      fn(running) {
+        let response = request(
+          running.port,
+          "GET / HTTP/1.1\r\nHost: localhost\r\n\r\n"
+        )
+        match length {
+          2 -> should.be_true(string.ends_with(response, "\r\n\r\n"))
+          _ -> should.be_true(string.ends_with(response, "\r\n\r\none"))
+        }
+      }
+    )
+  }
+}
+
+test "HTTP/1 HEAD and bodyless streams do not run their producer" {
+  loop status in [200, 204, 304] {
+    with_streaming(
+      fn(_) {
+        Some(stream_body.Stream(status, [], fn(_) {
+          panic as "bodyless stream ran"
+        }))
+      },
+      fn(running) {
+        let method = match status {
+          200 -> "HEAD"
+          _ -> "GET"
+        }
+        let response = request(
+          running.port,
+          method + " / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
+        )
+        should.be_true(
+          string.starts_with(
+            response,
+            "HTTP/1.1 " + pooka_int.to_string(status)
+          )
+        )
+        should.be_true(string.ends_with(response, "\r\n\r\n"))
+        should.be_false(string.contains(response, "transfer-encoding"))
+      }
+    )
+  }
+}
+
+test "HTTP/1 disconnect cancels a waiting stream producer" {
+  let started: otp.Subject(Pid) = otp.new_subject()
+  with_streaming(
+    fn(_) {
+      Some(stream_body.Stream(200, [], fn(_) {
+        otp.send(started, otp.me())
+        otp.sleep(10000)
+        Ok(Nil)
+      }))
+    },
+    fn(running) {
+      let client = should.be_ok(socket.connect(running.port))
+      let _ = should.be_ok(
+        socket.send(
+          client,
+          <<"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n":utf8>>,
+          <<>>
+        )
+      )
+      let assert Some(pid) = otp.receive(started, 2000)
+      let watch = otp.monitor(pid)
+      socket.close(client)
+      let _ = should.be_some(otp.wait_down(watch, 2000))
+    }
+  )
+}
+
+test "file streams preserve large binary bodies over HTTP/1 and HTTP/2" {
+  with_streaming(
+    fn(_) {
+      Some(
+        should.be_ok(
+          stream_body.file("test/support/large.bin", "application/octet-stream")
+        )
+      )
+    },
+    fn(running) {
+      let client = should.be_ok(socket.connect(running.port))
+      let _ = should.be_ok(
+        socket.send(
+          client,
+          <<"GET /file HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n":utf8>>,
+          <<>>
+        )
+      )
+      let response = should.be_ok(read_all(client, []))
+      let head_size = bit_array.byte_size(response) - 150000
+      let assert <<head:size(head_size)-bytes, body:size(150000)-bytes>> = response
+      should.be_true(
+        string.contains(
+          should.be_ok(bit_array.to_string(head)),
+          "content-length: 150000\r\n"
+        )
+      )
+      should.equal(body, <<0x55:size(1200000)>>)
+      socket.close(client)
+      let client = h2_open(running.port, True)
+      h2_get(client, 1, "/file")
+      should.equal(
+        h2_response(client, 1, <<>>, "", <<>>),
+        #("200", <<0x55:size(1200000)>>)
+      )
+      socket.close(client)
+    }
+  )
+}
+
+test "SSE events use the same stream source over HTTP/1 and HTTP/2" {
+  with_streaming(
+    fn(_) {
+      Some(
+        stream_body.events(
+          [stream_body.event("first"), stream_body.event("second")]
+        )
+      )
+    },
+    fn(running) {
+      let response = request(
+        running.port,
+        "GET /events HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
+      )
+      should.be_true(
+        string.contains(response, "content-type: text/event-stream\r\n")
+      )
+      should.be_true(string.contains(response, "data: first\n\n"))
+      should.be_true(string.contains(response, "data: second\n\n"))
+      let client = h2_open(running.port, True)
+      h2_get(client, 1, "/events")
+      should.equal(
+        h2_response(client, 1, <<>>, "", <<>>),
+        #("200", <<"data: first\n\ndata: second\n\n":utf8>>)
+      )
+      socket.close(client)
+    }
+  )
+}
+
+h2_ws_connect(client: socket.Socket, extra: List(Field)) -> Nil {
+  let fields = [
+    Field(":method", "CONNECT", False),
+    Field(":protocol", "websocket", False),
+    Field(":scheme", "http", False),
+    Field(":authority", "localhost", False),
+    Field(":path", "/chat", False),
+    Field("sec-websocket-version", "13", False)
+  ]
+  let #(block, _) = hpack.encode(
+    hpack.encoder(4096),
+    list.concat(fields, extra)
+  )
+  let _ = should.be_ok(
+    socket.send(
+      client,
+      http2.encode_frame(Headers(1, False, True, block)),
+      <<>>
+    )
+  )
+  Nil
+}
+
+h2_ws_head(client: socket.Socket, bytes: BitArray) -> #(List(Field), BitArray) {
+  let #(frame, rest) = h2_frame(client, bytes)
+  match frame {
+    Headers(1, False, True, block) -> #(
+      should.be_ok(hpack.decode(hpack.decoder(4096), block)).0,
+      rest
+    )
+    _ -> h2_ws_head(client, rest)
+  }
+}
+
+h2_ws_send(client: socket.Socket, bytes: BitArray) -> Nil {
+  match bytes {
+    <<>> -> Nil
+    <<first:size(16384)-bytes, rest:bytes>> -> {
+      let _ = should.be_ok(
+        socket.send(client, http2.encode_frame(Data(1, False, first)), <<>>)
+      )
+      h2_ws_send(client, rest)
+    }
+    _ -> {
+      let _ = should.be_ok(
+        socket.send(client, http2.encode_frame(Data(1, False, bytes)), <<>>)
+      )
+      Nil
+    }
+  }
+}
+
+h2_ws_messages(client: socket.Socket, reader: ws.Reader, buffer: BitArray) -> #(
+  List(ws.Message),
+  ws.Reader,
+  BitArray
+) {
+  let #(frame, rest) = h2_frame(client, buffer)
+  match frame {
+    Data(1, _, bytes) -> {
+      let size = bit_array.byte_size(bytes)
+      let _ = match size > 0 {
+        True -> socket.send(
+          client,
+          bit_array.concat(
+            [
+              http2.encode_frame(http2.WindowUpdate(0, size)),
+              http2.encode_frame(http2.WindowUpdate(1, size))
+            ]
+          ),
+          <<>>
+        )
+        False -> Ok(Nil)
+      }
+      let #(messages, reader) = should.be_ok(ws.feed(reader, bytes))
+      match messages {
+        [] -> h2_ws_messages(client, reader, rest)
+        _ -> #(messages, reader, rest)
+      }
+    }
+    http2.RstStream(1, _) -> panic as "WebSocket stream was reset"
+    _ -> h2_ws_messages(client, reader, rest)
+  }
+}
+
+test "HTTP/2 WebSocket answers CONNECT before any DATA or remote END_STREAM" {
+  with_ws(False, None, fn(running) {
+    let client = h2_open(running.port, True)
+    h2_ws_connect(client, [])
+    let #(fields, rest) = h2_ws_head(client, <<>>)
+    // Only :status and the server's Date: no HTTP/1 upgrade fields.
+    let assert [Field(":status", "200", False), Field("date", _, _)] = fields
+    let frame = ws.encode_frame(
+      ws.Frame(True, False, ws.Opcode.Text, <<"hello over h2":utf8>>),
+      Some(<<1, 2, 3, 4>>)
+    )
+    h2_ws_send(client, frame)
+    let #(messages, reader, rest) = h2_ws_messages(
+      client,
+      ws.reader(ws.Role.Client, 1024),
+      rest
+    )
+    should.equal(messages, [ws.TextMessage("hello over h2")])
+    let close = ws.encode_frame(
+      ws.Frame(True, False, ws.Opcode.Close, <<1000:16>>),
+      Some(<<5, 6, 7, 8>>)
+    )
+    h2_ws_send(client, close)
+    let #(messages, _, _) = h2_ws_messages(client, reader, rest)
+    should.equal(messages, [ws.CloseMessage(Some(1000), "")])
+    socket.close(client)
+  })
+}
+
+test "HTTP/2 WebSocket frames cross DATA and flow-control boundaries" {
+  with_ws(False, None, fn(running) {
+    let client = h2_open(running.port, True)
+    h2_ws_connect(client, [])
+    let #(_, rest) = h2_ws_head(client, <<>>)
+    let payload = <<0x55:size(800000)>>
+    // The server opened its connection window to 1 MiB in its first flight,
+    // which h2_ws_head read past.
+    let rest = h2_ws_send_credited(
+      client,
+      ws.encode_frame(
+        ws.Frame(True, False, ws.Opcode.Binary, payload),
+        Some(<<11, 22, 33, 44>>)
+      ),
+      65535,
+      http2.connection_window(),
+      rest
+    )
+    let #(messages, _, _) = h2_ws_messages(
+      client,
+      ws.reader(ws.Role.Client, 200000),
+      rest
+    )
+    should.equal(messages, [ws.BinaryMessage(payload)])
+    socket.close(client)
+  })
+}
+
+test "HTTP/2 WebSocket negotiates compression and subprotocol without HTTP/1 fields" {
+  with_ws(True, Some("chat"), fn(running) {
+    let client = h2_open(running.port, True)
+    h2_ws_connect(
+      client,
+      [
+        Field("sec-websocket-protocol", "chat", False),
+        Field("sec-websocket-extensions", "permessage-deflate", False)
+      ]
+    )
+    let #(fields, rest) = h2_ws_head(client, <<>>)
+    should.be_true(list.any(fields, fn(field) {
+      field.name == "sec-websocket-protocol" && field.value == "chat"
+    }))
+    should.be_true(list.any(fields, fn(field) {
+      field.name == "sec-websocket-extensions" && field.value == "permessage-deflate"
+    }))
+    should.be_false(list.any(fields, fn(field) {
+      field.name == "connection" || field.name == "upgrade" || field.name == "sec-websocket-accept" || field.name == "content-length"
+    }))
+    let config = ws.Deflate(False, False, 15, 15)
+    let #(bytes, _) = should.be_ok(
+      ws.write(
+        ws.writer(ws.Role.Client, Some(config)),
+        ws.TextMessage("compressed hello"),
+        Some(<<1, 3, 5, 7>>)
+      )
+    )
+    h2_ws_send(client, bytes)
+    let #(messages, _, _) = h2_ws_messages(
+      client,
+      ws.with_deflate(ws.reader(ws.Role.Client, 1024), config),
+      rest
+    )
+    should.equal(messages, [ws.TextMessage("compressed hello")])
+    socket.close(client)
+  })
+}
+
+test "HTTP/2 WebSocket input stays bounded while a handler is blocked" {
+  let started: otp.Subject(#(Pid, otp.Subject(Nil))) = otp.new_subject()
+  let app = whiplash.Application(handle, fn(_) {
+    Some(upgrade.Route(
+      fn(_) {
+        let gate: otp.Subject(Nil) = otp.new_subject()
+        otp.send(started, #(otp.me(), gate))
+        let _ = otp.receive(gate, 10000)
+        []
+      },
+      None,
+      False
+    ))
+  })
+  let running = should.be_ok(
+    whiplash.start_application(whiplash.Options(0, 1, 10, 64, 30000), app)
+  )
+  let client = h2_open(running.port, True)
+  h2_ws_connect(client, [])
+  let #(_, rest) = h2_ws_head(client, <<>>)
+  h2_ws_send(
+    client,
+    ws.encode_frame(
+      ws.Frame(True, False, ws.Opcode.Text, <<"wait":utf8>>),
+      Some(<<1, 2, 3, 4>>)
+    )
+  )
+  let assert Some(#(pid, _)) = otp.receive(started, 2000)
+  let watch = otp.monitor(pid)
+  h2_ws_send(client, <<0:size(800)>>)
+  should.equal(h2_reset(client, 1, rest).0, http2.ErrorCode.EnhanceYourCalm)
+  let _ = should.be_some(otp.wait_down(watch, 2000))
+  h2_get(client, 3, "/hello")
+  should.equal(
+    h2_response(client, 3, <<>>, "", <<>>),
+    #("200", <<"Hello, Joe!":utf8>>)
+  )
+  socket.close(client)
+  whiplash.stop(running)
+}
+
+// A real client must wait for WINDOW_UPDATE when its first 65535 bytes are
+// spent. The raw frame writer used by small tests intentionally has no window
+// state; use this sender for messages that cross the initial peer allowance.
+h2_ws_send_credited(
+  client: socket.Socket,
+  bytes: BitArray,
+  stream_window: Int,
+  connection_window: Int,
+  buffer: BitArray
+) -> BitArray {
+  match bytes {
+    <<>> -> buffer
+    _ -> {
+      let count = pooka_int.min(
+        16384,
+        pooka_int.min(
+          bit_array.byte_size(bytes),
+          pooka_int.min(stream_window, connection_window)
+        )
+      )
+      match count > 0 {
+        True -> {
+          let assert <<part:size(count)-bytes, rest:bytes>> = bytes
+          let _ = should.be_ok(
+            socket.send(client, http2.encode_frame(Data(1, False, part)), <<>>)
+          )
+          h2_ws_send_credited(
+            client,
+            rest,
+            stream_window - count,
+            connection_window - count,
+            buffer
+          )
+        }
+        False -> {
+          let #(frame, rest) = h2_frame(client, buffer)
+          match frame {
+            http2.WindowUpdate(0, increment) -> h2_ws_send_credited(
+              client,
+              bytes,
+              stream_window,
+              connection_window + increment,
+              rest
+            )
+            http2.WindowUpdate(1, increment) -> h2_ws_send_credited(
+              client,
+              bytes,
+              stream_window + increment,
+              connection_window,
+              rest
+            )
+            http2.RstStream(1, _) -> panic as "stream reset during upload"
+            _ -> h2_ws_send_credited(
+              client,
+              bytes,
+              stream_window,
+              connection_window,
+              rest
+            )
+          }
+        }
+      }
+    }
+  }
+}
+
+ws_all(
+  client: socket.Socket,
+  reader: ws.Reader,
+  bytes: BitArray,
+  want: Int,
+  acc: List(ws.Message)
+) -> #(List(ws.Message), ws.Reader) {
+  let #(messages, reader) = ws_messages(client, reader, bytes)
+  let acc = list.concat(acc, messages)
+  match list.length(acc) >= want {
+    True -> #(acc, reader)
+    False -> ws_all(client, reader, <<>>, want, acc)
+  }
+}
+
+test "a route's open function pushes uncompressed messages beside a compressed conversation" {
+  let route = upgrade.Route(
+    fn(message) {
+      match message {
+        ws.TextMessage(_) -> [message]
+        _ -> []
+      }
+    },
+    None,
+    True
+  ).with_open(fn(pusher) {
+    let _ = pusher.send(ws.TextMessage("welcome"))
+    let _ = pusher.send(ws.TextMessage("still here"))
+    should.be_error(pusher.send(ws.CloseMessage(Some(1000), "no")))
+    Nil
+  })
+  let application = whiplash.Application(handle, fn(request) {
+    match request.path {
+      "/chat" -> Some(route)
+      _ -> None
+    }
+  })
+  let running = should.be_ok(
+    whiplash.start_application(whiplash.options(0), application)
+  )
+  let client = should.be_ok(socket.connect(running.port))
+  let _ = should.be_ok(
+    socket.send(
+      client,
+      ws_headers("Sec-WebSocket-Extensions: permessage-deflate\r\n"),
+      <<>>
+    )
+  )
+  let #(head, rest) = ws_head(client, <<>>, 0)
+  should.be_true(
+    string.contains(head, "sec-websocket-extensions: permessage-deflate")
+  )
+  let config = ws.Deflate(False, False, 15, 15)
+  let reader = ws.with_deflate(ws.reader(ws.Role.Client, 1024), config)
+  let #(pushed, reader) = ws_all(client, reader, rest, 2, [])
+  should.equal(
+    pushed,
+    [ws.TextMessage("welcome"), ws.TextMessage("still here")]
+  )
+  // The conversation's own compressed replies are unaffected.
+  let writer = ws.writer(ws.Role.Client, Some(config))
+  let #(frame, _) = should.be_ok(
+    ws.write(writer, ws.TextMessage("compressed hello"), Some(<<1, 2, 3, 4>>))
+  )
+  let _ = should.be_ok(socket.send(client, frame, <<>>))
+  let #(echoed, _) = ws_messages(client, reader, <<>>)
+  should.equal(echoed, [ws.TextMessage("compressed hello")])
+  socket.close(client)
+  whiplash.stop(running)
+}
+
+test "every response carries an RFC 9110 Date unless the handler set one" {
+  with_server(whiplash.options(0), fn(running) {
+    let response = request(
+      running.port,
+      "GET /hello HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n"
+    )
+    let assert [_, after] = string.split(response, "\r\ndate: ")
+    let assert [date, ..] = string.split(after, "\r\n")
+    // IMF-fixdate: "Sun, 06 Nov 1994 08:49:37 GMT", always 29 characters.
+    should.equal(string.length(date), 29)
+    should.be_true(string.ends_with(date, " GMT"))
+  })
+}
+
+// An upload handler reports each piece as it reads it, then echoes the body.
+uploading(seen: otp.Subject(Int)) -> whiplash.Application {
+  whiplash.Application(handle, fn(_) { None }).with_uploads(fn(request) {
+    match request.path {
+      "/upload" -> Some(fn(_, reader: stream_body.Reader) {
+        let body = upload_pieces(reader, seen, [])
+        http.Response(200, [], body)
+      })
+      _ -> None
+    }
+  })
+}
+
+upload_pieces(
+  reader: stream_body.Reader,
+  seen: otp.Subject(Int),
+  acc: List(BitArray)
+) -> BitArray {
+  match should.be_ok(reader.read(2000)) {
+    None -> bit_array.concat(list.reverse(acc))
+    Some(piece) -> {
+      otp.send(seen, bit_array.byte_size(piece))
+      upload_pieces(reader, seen, [piece, ..acc])
+    }
+  }
+}
+
+test "HTTP/1 upload routes read the body while it is still arriving" {
+  let seen: otp.Subject(Int) = otp.new_subject()
+  let running = should.be_ok(
+    whiplash.start_application(whiplash.options(0), uploading(seen))
+  )
+  let client = should.be_ok(socket.connect(running.port))
+  let _ = should.be_ok(
+    socket.send(
+      client,
+      <<"POST /upload HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n5\r\nhello\r\n":utf8>>,
+      <<>>
+    )
+  )
+  // The handler has the first piece before the rest of the body is sent.
+  should.equal(otp.receive(seen, 2000), Some(5))
+  let _ = should.be_ok(
+    socket.send(client, <<"6\r\n world\r\n0\r\n\r\n":utf8>>, <<>>)
+  )
+  let response = should.be_ok(read_all(client, []))
+  should.be_true(
+    string.ends_with(
+      should.be_ok(bit_array.to_string(response)),
+      "\r\n\r\nhello world"
+    )
+  )
+  socket.close(client)
+  // Other routes still gather their body first.
+  should.be_true(
+    string.ends_with(
+      request(
+        running.port,
+        "POST /echo HTTP/1.1\r\nHost: x\r\nContent-Length: 3\r\nConnection: close\r\n\r\nabc"
+      ),
+      "abc"
+    )
+  )
+  whiplash.stop(running)
+}
+
+test "HTTP/2 upload routes read DATA while the stream is still open" {
+  let seen: otp.Subject(Int) = otp.new_subject()
+  let running = should.be_ok(
+    whiplash.start_application(whiplash.options(0), uploading(seen))
+  )
+  let client = should.be_ok(socket.connect(running.port))
+  let opening = bit_array.concat([
+    http2.preface(),
+    http2.encode_frame(SettingsFrame(False, [])),
+    http2.encode_frame(SettingsFrame(True, [])),
+    http2.encode_frame(Headers(1, False, True, h2_request("POST", "/upload"))),
+    http2.encode_frame(Data(1, False, <<"hello":utf8>>))
+  ])
+  let _ = should.be_ok(socket.send(client, opening, <<>>))
+  should.equal(otp.receive(seen, 2000), Some(5))
+  let _ = should.be_ok(
+    socket.send(
+      client,
+      http2.encode_frame(Data(1, True, <<" world":utf8>>)),
+      <<>>
+    )
+  )
+  should.equal(
+    h2_response(client, 1, <<>>, "", <<>>),
+    #("200", <<"hello world":utf8>>)
+  )
+  socket.close(client)
+  whiplash.stop(running)
+}
+
+h2_ws_all(
+  client: socket.Socket,
+  reader: ws.Reader,
+  buffer: BitArray,
+  want: Int,
+  acc: List(ws.Message)
+) -> #(List(ws.Message), BitArray) {
+  let #(messages, reader, rest) = h2_ws_messages(client, reader, buffer)
+  let acc = list.concat(acc, messages)
+  match list.length(acc) >= want {
+    True -> #(acc, rest)
+    False -> h2_ws_all(client, reader, rest, want, acc)
+  }
+}
+
+test "HTTP/2 WebSocket routes push through the stream's DATA" {
+  let route = upgrade.Route(
+    fn(message) {
+      match message {
+        ws.TextMessage(_) -> [message]
+        _ -> []
+      }
+    },
+    None,
+    False
+  ).with_open(fn(pusher) {
+    let _ = pusher.send(ws.TextMessage("pushed one"))
+    let _ = pusher.send(ws.TextMessage("pushed two"))
+    Nil
+  })
+  let application = whiplash.Application(handle, fn(request) {
+    match request.path {
+      "/chat" -> Some(route)
+      _ -> None
+    }
+  })
+  let running = should.be_ok(
+    whiplash.start_application(whiplash.options(0), application)
+  )
+  let client = h2_open(running.port, True)
+  h2_ws_connect(client, [])
+  let #(_, rest) = h2_ws_head(client, <<>>)
+  let #(pushed, rest) = h2_ws_all(
+    client,
+    ws.reader(ws.Role.Client, 1024),
+    rest,
+    2,
+    []
+  )
+  should.equal(
+    pushed,
+    [ws.TextMessage("pushed one"), ws.TextMessage("pushed two")]
+  )
+  // The conversation still answers on the same stream.
+  h2_ws_send(
+    client,
+    ws.encode_frame(
+      ws.Frame(True, False, ws.Opcode.Text, <<"hi":utf8>>),
+      Some(<<1, 2, 3, 4>>)
+    )
+  )
+  let #(echoed, _) = h2_ws_all(
+    client,
+    ws.reader(ws.Role.Client, 1024),
+    rest,
+    1,
+    []
+  )
+  should.equal(echoed, [ws.TextMessage("hi")])
+  socket.close(client)
+  whiplash.stop(running)
+}
+
+h1_body(client: socket.Socket, path: String) -> String {
+  let _ = should.be_ok(
+    socket.send(
+      client,
+      <<("GET " + path + " HTTP/1.1\r\nHost: x\r\n\r\n"):utf8>>,
+      <<>>
+    )
+  )
+  let assert [_, body] = string.split(
+    should.be_ok(bit_array.to_string(h1_read(client, <<>>))),
+    "\r\n\r\n"
+  )
+  body
+}
+
+// One complete response with a content-length.
+h1_read(client: socket.Socket, acc: BitArray) -> BitArray {
+  let acc = <<acc:bits, should.be_ok(socket.recv(client, 2000)):bits>>
+  let text = should.be_ok(bit_array.to_string(acc))
+  match string.split(text, "\r\n\r\n") {
+    [head, body] -> match string.split(
+      string.lowercase(head),
+      "content-length: "
+    ) {
+      [_, rest] -> {
+        let assert [digits, ..] = string.split(rest, "\r\n")
+        match string.byte_size(body) >= should.be_ok(pooka_int.parse(digits)) {
+          True -> acc
+          False -> h1_read(client, acc)
+        }
+      }
+      _ -> acc
+    }
+    _ -> h1_read(client, acc)
+  }
+}
+
+test "a served file that changes is seen again within a second" {
+  let path = "build/served-file.txt"
+  let _ = should.be_ok(pooka_file.write(path, "first"))
+  with_streaming(
+    fn(request) {
+      match request.path {
+        "/file" -> match stream_body.file(path, "text/plain") {
+          Ok(source) -> Some(source)
+          Error(_) -> None
+        }
+        _ -> None
+      }
+    },
+    fn(running) {
+      let client = should.be_ok(socket.connect(running.port))
+      should.equal(h1_body(client, "/file"), "first")
+      let _ = should.be_ok(pooka_file.write(path, "second, longer"))
+      otp.sleep(1100)
+      should.equal(h1_body(client, "/file"), "second, longer")
+      socket.close(client)
+    }
+  )
+}
+
+test "an HTTP/1 upload whose body arrives with its head reads it in order" {
+  let seen: otp.Subject(Int) = otp.new_subject()
+  let running = should.be_ok(
+    whiplash.start_application(whiplash.options(0), uploading(seen))
+  )
+  let response = request(
+    running.port,
+    "POST /upload HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n3\r\none\r\n3\r\ntwo\r\n0\r\n\r\n"
+  )
+  should.be_true(string.ends_with(response, "\r\n\r\nonetwo"))
+  should.equal(otp.receive(seen, 1000), Some(3))
+  should.equal(otp.receive(seen, 1000), Some(3))
+  whiplash.stop(running)
+}
+
+test "a plain CONNECT is answered 501 on both protocols, without the handler" {
+  with_server(whiplash.options(0), fn(running) {
+    let response = request(
+      running.port,
+      "CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n"
+    )
+    should.be_true(
+      string.starts_with(response, "HTTP/1.1 501 Not Implemented\r\n")
+    )
+    let client = should.be_ok(socket.connect(running.port))
+    let #(block, _) = hpack.encode(hpack.encoder(4096), [
+      Field(":method", "CONNECT", False),
+      Field(":authority", "example.com:443", False)
+    ])
+    let _ = should.be_ok(socket.send(
+      client,
+      bit_array.concat([
+        http2.preface(),
+        http2.encode_frame(SettingsFrame(False, [])),
+        http2.encode_frame(SettingsFrame(True, [])),
+        http2.encode_frame(Headers(1, False, True, block))
+      ]),
+      <<>>
+    ))
+    let #(status, _) = h2_response(client, 1, <<>>, "", <<>>)
+    should.equal(status, "501")
+    socket.close(client)
+  })
+}
+
+child_pid(running: whiplash.Running, id: String) -> Option(Pid) {
+  match list.find(
+    supervisor.children(running.tree),
+    fn(child: #(String, Option(Pid))) { child.0 == id }
+  ) {
+    Some(#(_, pid)) -> pid
+    None -> None
+  }
+}
+
+// Wait until a child has a pid other than `old`.
+restarted(running: whiplash.Running, id: String, old: Pid, tries: Int) -> Pid {
+  match child_pid(running, id) {
+    Some(pid) if pid != old -> pid
+    _ -> match tries {
+      0 -> panic as "child was not restarted"
+      _ -> {
+        otp.sleep(20)
+        restarted(running, id, old, tries - 1)
+      }
+    }
+  }
+}
+
+test "a killed acceptor is restarted and the server keeps accepting" {
+  with_server(whiplash.options(0), fn(running) {
+    let assert Some(old) = child_pid(running, "acceptor-0")
+    otp.kill(old)
+    let _ = restarted(running, "acceptor-0", old, 100)
+    // Every acceptor is busy in turn; several requests reach the new one too.
+    loop _ in list.range(0, 16) {
+      should.be_true(
+        string.ends_with(
+          request(
+            running.port,
+            "GET /hello HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n"
+          ),
+          "Hello, Joe!"
+        )
+      )
+    }
+  })
+}
+
+test "a killed listener restarts the tree on the same port" {
+  // Find a free port, then serve on it explicitly: a restart re-binds it.
+  let probe = should.be_ok(whiplash.start(whiplash.options(0), handle))
+  let port = probe.port
+  whiplash.stop(probe)
+  let running = should.be_ok(whiplash.start(whiplash.options(port), handle))
+  let assert Some(old) = child_pid(running, "listener")
+  otp.kill(old)
+  let _ = restarted(running, "listener", old, 200)
+  should.be_true(
+    string.ends_with(
+      request(
+        port,
+        "GET /hello HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n"
+      ),
+      "Hello, Joe!"
+    )
+  )
+  whiplash.stop(running)
+}
+
+test "clients that vanish mid-head or mid-body leave the server serving" {
+  with_server(whiplash.options(0), fn(running) {
+    loop partial in [
+      "GET /hello HTTP/1.1\r\nHo",
+      "POST /echo HTTP/1.1\r\nHost: x\r\nContent-Length: 10\r\n\r\nabc",
+      "POST /echo HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nab"
+    ] {
+      let client = should.be_ok(socket.connect(running.port))
+      let _ = should.be_ok(socket.send(client, <<partial:utf8>>, <<>>))
+      socket.close(client)
+    }
+    should.be_true(
+      string.ends_with(
+        request(
+          running.port,
+          "GET /hello HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n"
+        ),
+        "Hello, Joe!"
+      )
+    )
+  })
+}
+
+test "a listener restart leaves established connections serving" {
+  with_server(whiplash.options(0), fn(running) {
+    let client = should.be_ok(socket.connect(running.port))
+    should.equal(h1_body(client, "/hello"), "Hello, Joe!")
+    let assert Some(old) = child_pid(running, "listener")
+    otp.kill(old)
+    let _ = restarted(running, "listener", old, 200)
+    // The same keep-alive connection, and a new one on the same port.
+    should.equal(h1_body(client, "/hello"), "Hello, Joe!")
+    socket.close(client)
+    should.be_true(
+      string.ends_with(
+        request(
+          running.port,
+          "GET /hello HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n"
+        ),
+        "Hello, Joe!"
+      )
+    )
+  })
+}
+
+test "an idle keep-alive connection hibernates and still serves its next request or times out" {
+  with_server(whiplash.Options(0, 2, 16, 1048576, 2600), fn(running) {
+    let client = should.be_ok(socket.connect(running.port))
+    should.equal(h1_body(client, "/hello"), "Hello, Joe!")
+    // Past the two quiet seconds after which the connection hibernates.
+    otp.sleep(2300)
+    should.equal(h1_body(client, "/hello"), "Hello, Joe!")
+    // A hibernating connection still ends at its deadline: 408, then close.
+    let response = should.be_ok(
+      bit_array.to_string(should.be_ok(read_all(client, [])))
+    )
+    should.be_true(string.starts_with(response, "HTTP/1.1 408"))
+    socket.close(client)
+  })
+}
+
+test "an idle HTTP/2 connection hibernates and still serves its next request or times out" {
+  with_server(whiplash.Options(0, 2, 16, 1048576, 2600), fn(running) {
+    let client = h2_open(running.port, True)
+    h2_get(client, 1, "/hello")
+    let #(status, body, rest, decoder) = h2_response_state(
+      client,
+      1,
+      <<>>,
+      "",
+      <<>>,
+      hpack.decoder(4096)
+    )
+    should.equal(#(status, body), #("200", <<"Hello, Joe!":utf8>>))
+    // Past the two quiet seconds after which the connection hibernates.
+    otp.sleep(2300)
+    h2_get(client, 3, "/hello")
+    let #(status, body, rest, _) = h2_response_state(
+      client,
+      3,
+      rest,
+      "",
+      <<>>,
+      decoder
+    )
+    should.equal(#(status, body), #("200", <<"Hello, Joe!":utf8>>))
+    // A hibernating connection still ends at its deadline, with GOAWAY.
+    let more = should.be_ok(read_all(client, []))
+    should.be_true(
+      h2_has_goaway(<<rest:bits, more:bits>>, http2.ErrorCode.NoError)
+    )
+    socket.close(client)
+  })
+}
+
+test "an HTTP/1 upload with a small declared length arriving in pieces is answered whole" {
+  let seen: otp.Subject(Int) = otp.new_subject()
+  let running = should.be_ok(
+    whiplash.start_application(whiplash.options(0), uploading(seen))
+  )
+  let client = should.be_ok(socket.connect(running.port))
+  let _ = should.be_ok(
+    socket.send(
+      client,
+      <<"POST /upload HTTP/1.1\r\nHost: x\r\nContent-Length: 11\r\nConnection: close\r\n\r\nhello":utf8>>,
+      <<>>
+    )
+  )
+  otp.sleep(50)
+  let _ = should.be_ok(socket.send(client, <<" world":utf8>>, <<>>))
+  let response = should.be_ok(read_all(client, []))
+  should.be_true(
+    string.ends_with(
+      should.be_ok(bit_array.to_string(response)),
+      "\r\n\r\nhello world"
+    )
+  )
+  socket.close(client)
+  whiplash.stop(running)
+}
+
+test "an HTTP/2 upload with a small declared length is given to its handler whole" {
+  let seen: otp.Subject(Int) = otp.new_subject()
+  let running = should.be_ok(
+    whiplash.start_application(whiplash.options(0), uploading(seen))
+  )
+  let client = should.be_ok(socket.connect(running.port))
+  let #(block, _) = hpack.encode(hpack.encoder(4096), [
+    Field(":method", "POST", False),
+    Field(":scheme", "http", False),
+    Field(":path", "/upload", False),
+    Field(":authority", "localhost", False),
+    Field("content-length", "11", False)
+  ])
+  let _ = should.be_ok(socket.send(
+    client,
+    bit_array.concat([
+      http2.preface(),
+      http2.encode_frame(SettingsFrame(False, [])),
+      http2.encode_frame(SettingsFrame(True, [])),
+      http2.encode_frame(Headers(1, False, True, block)),
+      http2.encode_frame(Data(1, False, <<"hello":utf8>>))
+    ]),
+    <<>>
+  ))
+  // Nothing reaches the handler until the body has ended; then it is one piece.
+  should.equal(otp.receive(seen, 200), None)
+  let _ = should.be_ok(
+    socket.send(
+      client,
+      http2.encode_frame(Data(1, True, <<" world":utf8>>)),
+      <<>>
+    )
+  )
+  should.equal(
+    h2_response(client, 1, <<>>, "", <<>>),
+    #("200", <<"hello world":utf8>>)
+  )
+  should.equal(otp.receive(seen, 0), Some(11))
+  socket.close(client)
+  whiplash.stop(running)
+}
+
+test "targets keep everything after the first question mark as the query, and hosts their port" {
+  let app = whiplash.Application(
+    fn(request: http.Request) {
+      let query = match request.query {
+        Some(q) -> q
+        None -> "-"
+      }
+      let port = match request.port {
+        Some(p) -> pooka_int.to_string(p)
+        None -> "-"
+      }
+      http.text(
+        200,
+        request.path + "|" + query + "|" + request.host + "|" + port
+      )
+    },
+    fn(_) { None }
+  )
+  let running = should.be_ok(
+    whiplash.start_application(whiplash.options(0), app)
+  )
+  let get = fn(target: String, host: String) {
+    let response = request(
+      running.port,
+      "GET " + target + " HTTP/1.1\r\nHost: " + host + "\r\nConnection: close\r\n\r\n"
+    )
+    let assert [_, body] = string.split(response, "\r\n\r\n")
+    body
+  }
+  should.equal(get("/a/b", "example.org"), "/a/b|-|example.org|-")
+  should.equal(
+    get("/a?x=1?y=2", "example.org:8080"),
+    "/a|x=1?y=2|example.org|8080"
+  )
+  should.equal(get("/a?", "example.org:80"), "/a||example.org|-")
+  should.equal(get("/", "[::1]:8080"), "/|-|[::1]|8080")
+  whiplash.stop(running)
+}

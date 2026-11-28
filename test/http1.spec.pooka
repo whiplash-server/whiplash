@@ -1,0 +1,302 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//// HTTP/1.1 against RFC 9112 and llhttp's test suite, vendored in
+//// test/support/llhttp.
+////
+//// llhttp's cases are Markdown: an `http` block of input, a `log` block of
+//// events. The input is normalised as its own runner does: the final newline
+//// is dropped, a backslash before a line break joins the lines, every line
+//// break becomes CRLF, then `\r`, `\n`, `\t`, `\f`, `\xNN` and octal escapes
+//// are decoded. A log ending in `error=` means the input must be refused.
+
+module http1_test
+
+import poke/should
+import pooka/bit_array
+import whiplash/http1.{
+  BodyChunk, Event, MessageEnd, RequestHead, Trailers
+}
+import pooka/list
+import pooka/string
+
+_parse(text: String) -> Result(List(Event), http1.Http1Error) {
+  let parser = http1.requests(http1.default_limits())
+  let #(events, _) = http1.feed(parser, <<text:utf8>>)?
+  Ok(events)
+}
+
+/// Feed the bytes one at a time: the result must not depend on how the
+/// input was split.
+_parse_bytewise(text: String) -> Result(List(Event), http1.Http1Error) {
+  let #(events, _) = list.try_fold(
+    string.graphemes(text),
+    #([], http1.requests(http1.default_limits())),
+    fn(acc: #(List(Event), http1.Parser), piece: String) {
+      let #(found, parser) = http1.feed(acc.1, <<piece:utf8>>)?
+      Ok(#(list.concat(acc.0, found), parser))
+    }
+  )?
+  Ok(events)
+}
+
+// --- RFC 9112 -------------------------------------------------------------------------
+
+test "a simple GET, in one piece and byte by byte" {
+  let text = "GET /hello HTTP/1.1\r\nHost: example.com\r\n\r\n"
+  let events = should.be_ok(_parse(text))
+  should.equal(events, should.be_ok(_parse_bytewise(text)))
+  let assert [
+    RequestHead(
+      "GET",
+      "/hello",
+      http1.Version.Http11,
+      headers,
+      None,
+      False,
+      True,
+      False
+    ),
+    MessageEnd
+  ] = events
+  should.equal(headers, [#("host", "example.com")])
+}
+
+test "pipelined requests come out in order" {
+  let text = "GET /a HTTP/1.1\r\nHost: x\r\n\r\nGET /b HTTP/1.1\r\nHost: x\r\n\r\n"
+  let targets = list.filter_map(should.be_ok(_parse(text)), fn(event: Event) {
+    match event {
+      RequestHead(_, target, _, _, _, _, _, _) -> Some(target)
+      _ -> None
+    }
+  })
+  should.equal(targets, ["/a", "/b"])
+}
+
+test "a Content-Length body, then the end" {
+  let events = should.be_ok(
+    _parse("POST /echo HTTP/1.1\r\nHost: x\r\nContent-Length: 3\r\n\r\nabc")
+  )
+  should.equal(list.drop(events, 1), [BodyChunk(<<"abc":utf8>>), MessageEnd()])
+}
+
+test "a chunked body with an extension and trailers" {
+  let text = "POST /echo/chunked HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n3;name=value\r\nabc\r\n0\r\nChecksum: 1\r\n\r\n"
+  let events = should.be_ok(_parse(text))
+  should.equal(list.drop(events, 1), [
+    BodyChunk(<<"abc":utf8>>),
+    Trailers([#("checksum", "1")]),
+    MessageEnd()
+  ])
+}
+
+test "HTTP/1.0 closes by default, HTTP/1.1 keeps the connection" {
+  let assert [RequestHead(_, _, _, _, _, _, False, _), ..] = should.be_ok(
+    _parse("GET / HTTP/1.0\r\n\r\n")
+  )
+  let assert [RequestHead(_, _, _, _, _, _, True, _), ..] = should.be_ok(
+    _parse("GET / HTTP/1.1\r\nHost: x\r\n\r\n")
+  )
+  let assert [RequestHead(_, _, _, _, _, _, False, _), ..] = should.be_ok(
+    _parse("GET / HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+  )
+}
+
+test "Expect: 100-continue is reported before the body" {
+  let assert [RequestHead(_, _, _, _, _, _, _, True)] = should.be_ok(_parse(
+    "POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 5\r\nExpect: 100-continue\r\n\r\n"
+  ))
+}
+
+// --- smuggling and other refusals (RFC 9112 sections 2.2, 3, 5, 6) ----------------------
+
+test "Content-Length and Transfer-Encoding together are refused" {
+  let problem = should.be_error(
+    _parse(
+      "POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 3\r\nTransfer-Encoding: chunked\r\n\r\n"
+    )
+  )
+  should.equal(problem.status, 400)
+}
+
+test "differing Content-Lengths, and invalid ones, are refused" {
+  should.be_error(
+    _parse(
+      "POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 3\r\nContent-Length: 4\r\n\r\n"
+    )
+  )
+  should.be_error(
+    _parse("POST / HTTP/1.1\r\nHost: x\r\nContent-Length: -1\r\n\r\n")
+  )
+  should.be_error(
+    _parse("POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 1 2\r\n\r\n")
+  )
+}
+
+test "a request Transfer-Encoding must end in chunked" {
+  should.equal(
+    should.be_error(
+      _parse("POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: gzip\r\n\r\n")
+    ).status,
+    400
+  )
+}
+
+test "obsolete line folding, bare LF and spaces before the colon are refused" {
+  should.be_error(_parse("GET / HTTP/1.1\r\nHost: x\r\nX: a\r\n b\r\n\r\n"))
+  should.be_error(_parse("GET / HTTP/1.1\nHost: x\n\n"))
+  should.be_error(_parse("GET / HTTP/1.1\r\nHost : x\r\n\r\n"))
+}
+
+test "HTTP/1.1 requests need exactly one Host" {
+  should.be_error(_parse("GET / HTTP/1.1\r\n\r\n"))
+  should.be_error(_parse("GET / HTTP/1.1\r\nHost: a\r\nHost: b\r\n\r\n"))
+}
+
+test "limits: a long request line is 414, many headers 431" {
+  let long = "GET /" + string.repeat("a", 9000) + " HTTP/1.1\r\nHost: x\r\n\r\n"
+  should.equal(should.be_error(_parse(long)).status, 414)
+  let many = "GET / HTTP/1.1\r\nHost: x\r\n" + string.repeat("X-A: 1\r\n", 101) + "\r\n"
+  should.equal(should.be_error(_parse(many)).status, 431)
+}
+
+test "an unknown version is 505" {
+  should.equal(
+    should.be_error(_parse("GET / HTTP/2.0\r\nHost: x\r\n\r\n")).status,
+    505
+  )
+}
+
+// --- the serialiser ---------------------------------------------------------------------
+
+test "a response head, chunks and the last chunk" {
+  should.equal(
+    http1.response_head(http1.Version.Http11, 200, [#("content-length", "11")]),
+    <<"HTTP/1.1 200 OK\r\ncontent-length: 11\r\n\r\n":utf8>>
+  )
+  should.equal(http1.chunk(<<"hello,":utf8>>), <<"6\r\nhello,\r\n":utf8>>)
+  should.equal(http1.chunk(<<>>), <<>>)
+  should.equal(http1.last_chunk([]), <<"0\r\n\r\n":utf8>>)
+}
+
+// --- llhttp's suite -----------------------------------------------------------------------
+
+// llhttp's strict request and response cases run in llhttp.spec.pooka.
+
+test "an upgrade boundary preserves every following byte across TCP splits" {
+  let head = <<"GET /chat HTTP/1.1\r\nHost: localhost\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nContent-Length: 0\r\n\r\n":utf8>>
+  let frame = <<0x81, 0x82, 1, 2, 3, 4, 65, 66>>
+  let bytes = <<head:bits, frame:bits>>
+  loop size in list.range(0, bit_array.byte_size(bytes) + 1) {
+    let assert <<first:size(size)-bytes, rest:bytes>> = bytes
+    let #(before, parser) = should.be_ok(
+      http1.feed(http1.requests(http1.default_limits()), first)
+    )
+    let #(after, parser) = should.be_ok(http1.feed(parser, rest))
+    let assert [http1.RequestHead(_, _, _, _, _, _, _, _), http1.MessageEnd] = list.concat(
+      before,
+      after
+    )
+    should.equal(parser.state, http1.Upgraded())
+    should.equal(parser.buffer, frame)
+    should.equal(http1.finish(parser), Ok([]))
+  }
+}
+
+test "empty lines before a request line are ignored, even split across feeds" {
+  let assert [RequestHead("GET", "/", _, _, _, _, _, _), MessageEnd] = should.be_ok(
+    _parse("\r\n\r\nGET / HTTP/1.1\r\nHost: x\r\n\r\n")
+  )
+  let parser = http1.requests(http1.default_limits())
+  let #(none, parser) = should.be_ok(http1.feed(parser, <<"\r":utf8>>))
+  should.equal(none, [])
+  let #(events, _) = should.be_ok(
+    http1.feed(parser, <<"\nGET / HTTP/1.1\r\nHost: x\r\n\r\n":utf8>>)
+  )
+  should.equal(list.length(events), 2)
+}
+
+test "a Content-Length beyond 63 bits is refused" {
+  should.equal(
+    should.be_error(
+      _parse(
+        "PUT / HTTP/1.1\r\nHost: x\r\nContent-Length: 1000000000000000000000\r\n\r\n"
+      )
+    ).status,
+    400
+  )
+}
+
+// --- responses, for clients ---------------------------------------------------------------
+
+_response(parser: http1.Parser, text: String) -> List(Event) {
+  let #(events, _) = should.be_ok(http1.feed(parser, <<text:utf8>>))
+  events
+}
+
+test "a response to HEAD has no body, whatever its length says" {
+  let parser = http1.responses(http1.default_limits()) |> http1.expect("HEAD")
+  let assert [
+    http1.ResponseHead(http1.Version.Http11, 200, "OK", _),
+    MessageEnd
+  ] = _response(
+    parser,
+    "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\n"
+  )
+}
+
+test "an interim response leaves its request waiting for the final one" {
+  let parser = http1.responses(http1.default_limits()) |> http1.expect("HEAD") |> http1.expect(
+    "GET"
+  )
+  let events = _response(
+    parser,
+    "HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nabc"
+  )
+  // 100 and the HEAD's 200 have no body; the GET's 200 carries three bytes.
+  should.equal(body_of(events), <<"abc":utf8>>)
+  should.equal(
+    list.length(list.filter(events, fn(event: Event) {
+      match event {
+        MessageEnd -> True
+        _ -> False
+      }
+    })),
+    3
+  )
+}
+
+test "a response without a length runs until the connection closes" {
+  let parser = http1.responses(http1.default_limits())
+  let #(events, parser) = should.be_ok(
+    http1.feed(parser, <<"HTTP/1.0 200 OK\r\n\r\npart one, ":utf8>>)
+  )
+  let #(more, parser) = should.be_ok(http1.feed(parser, <<"part two":utf8>>))
+  should.equal(
+    body_of(list.concat(events, more)),
+    <<"part one, part two":utf8>>
+  )
+  should.equal(http1.finish(parser), Ok([MessageEnd()]))
+}
+
+test "a 2xx answer to CONNECT and a 101 hand the connection over" {
+  let parser = http1.responses(http1.default_limits()) |> http1.expect(
+    "CONNECT"
+  )
+  let assert [http1.ResponseHead(_, 200, _, _), MessageEnd] = _response(
+    parser,
+    "HTTP/1.1 200 Connection established\r\n\r\n"
+  )
+  let assert [http1.ResponseHead(_, 101, _, _), MessageEnd] = _response(
+    http1.responses(http1.default_limits()),
+    "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n"
+  )
+}
+
+body_of(events: List(Event)) -> BitArray {
+  bit_array.concat(list.filter_map(events, fn(event: Event) {
+    match event {
+      BodyChunk(data) -> Some(data)
+      _ -> None
+    }
+  }))
+}

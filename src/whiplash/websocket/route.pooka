@@ -1,0 +1,439 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//// WebSocket routes: what a server does with a conversation once a client
+//// has upgraded, over HTTP/1.1, HTTP/2 (RFC 8441) or HTTP/3 (RFC 9220).
+////
+//// A `Route` answers each message with the messages to send back. PONGs and
+//// close replies are automatic. `with_open` adds a function that runs beside
+//// the conversation with a `Pusher`, for messages the server sends on its
+//// own, such as a broadcast.
+////
+//// ```pooka
+//// let echo = route.Route(fn(message) { [message] }, None, True)
+//// ```
+module route
+
+import whiplash/socket
+import whiplash/websocket as ws
+import whiplash/http1
+import pooka/http
+import pooka/list
+import whiplash/body
+import pooka/otp
+
+/// A conversation needs only ordered bytes in and out. HTTP/1 supplies a
+/// socket; HTTP/2 supplies flow-controlled DATA and a bounded input channel.
+/// `wait` reads with a deadline and passes on what came; over HTTP/1 a quiet
+/// conversation hibernates meanwhile, so it must be the reader's last call.
+class Transport(
+  read: fn(Int) -> Result(BitArray, String),
+  write: fn(BitArray) -> Result(Nil, String)
+) {
+  wait(timeout: Int, resume: fn(Result(BitArray, String)) -> Nil) -> Nil {
+    resume(read(timeout))
+  }
+}
+
+// HTTP/1: after two quiet seconds the conversation's process hibernates, so
+// an idle WebSocket holds little memory.
+class _Idling is Transport {
+  let client: socket.Socket
+
+  new(
+    client: socket.Socket,
+    read: fn(Int) -> Result(BitArray, String),
+    write: fn(BitArray) -> Result(Nil, String)
+  ) {
+    super.new(read, write)
+    self.client = client
+  }
+
+  wait(timeout: Int, resume: fn(Result(BitArray, String)) -> Nil) -> Nil {
+    socket.idle(client, 2000, timeout, resume)
+  }
+}
+
+/// A WebSocket conversation: the reply to each message, the subprotocol to
+/// select (only if the client offered it), and whether to accept
+/// permessage-deflate when the client asks. Without an acceptable offer,
+/// messages go uncompressed.
+class Route(
+  on_message: fn(ws.Message) -> List(ws.Message),
+  protocol: Option(String),
+  compression: Bool
+) {
+  /// The function to run beside the conversation, if any.
+  opened() -> Option(fn(Pusher) -> Nil) {
+    None
+  }
+
+  /// Run `open` in a process linked to the conversation once the upgrade
+  /// succeeds. It receives a Pusher: messages that the server sends on its
+  /// own, such as a broadcast or a clock. Pushed messages are never
+  /// compressed (RFC 7692 lets any message go uncompressed), so they do not
+  /// disturb the conversation's compression context. Over HTTP/1 the pusher
+  /// writes to the socket; over HTTP/2 its frames join the stream's DATA.
+  with_open(open: fn(Pusher) -> Nil) -> Route {
+    _OpenRoute(on_message, protocol, compression, open)
+  }
+}
+
+class _OpenRoute is Route {
+  let open: fn(Pusher) -> Nil
+
+  new(
+    on_message: fn(ws.Message) -> List(ws.Message),
+    protocol: Option(String),
+    compression: Bool,
+    open: fn(Pusher) -> Nil
+  ) {
+    super.new(on_message, protocol, compression)
+    self.open = open
+  }
+
+  opened() -> Option(fn(Pusher) -> Nil) {
+    Some(open)
+  }
+}
+
+/// Sends text, binary and ping messages to one client. A failed send means
+/// the client has gone: drop the pusher. A message pushed while the closing
+/// handshake runs may still be written just before the Close frame.
+class Pusher(post: fn(ws.Message) -> Result(Nil, String)) {
+  send(message: ws.Message) -> Result(Nil, String) {
+    post(message)
+  }
+}
+
+/// What an HTTP/2 conversation reads from its connection: the peer's bytes,
+/// or a frame the application pushed, to be written in turn.
+class Incoming {}
+
+class Input(bytes: BitArray) is Incoming
+
+class Pushed(frame: BitArray) is Incoming
+
+/// A Pusher writing each message, as an uncompressed frame, through `write`.
+pusher(write: fn(BitArray) -> Result(Nil, String)) -> Pusher {
+  _pusher(write)
+}
+
+_pusher(write: fn(BitArray) -> Result(Nil, String)) -> Pusher {
+  Pusher(fn(message) {
+    match message {
+      ws.CloseMessage(_, _) -> Error(
+        "close the conversation by replying with a CloseMessage"
+      )
+      ws.PongMessage(_) -> Error("pongs are automatic")
+      _ -> match ws.write(ws.writer(ws.Role.Server, None), message, None) {
+        Ok(#(bytes, _)) -> write(bytes)
+        Error(_) -> Error("invalid WebSocket message")
+      }
+    }
+  })
+}
+
+/// The initial HTTP bytes have already been checked and bounded by HTTP/1.
+serve(
+  client: socket.Socket,
+  method: String,
+  headers: List(#(String, String)),
+  bytes: BitArray,
+  route: Route,
+  max_message: Int,
+  timeout: Int
+) -> Nil {
+  match ws.check_upgrade(method, headers) {
+    Error(_) -> {
+      let #(status, fields) = match http.find_header(
+        headers,
+        "sec-websocket-version"
+      ) {
+        Some("13") -> #(400, [#("content-length", "0")])
+        _ -> #(
+          426,
+          [
+            #("content-length", "0"),
+            #("upgrade", "websocket"),
+            #("sec-websocket-version", "13")
+          ]
+        )
+      }
+      let _ = socket.send(
+        client,
+        http1.response_head(http1.Version.Http11, status, fields),
+        <<>>
+      )
+      Nil
+    }
+    Ok(request) -> match route.protocol {
+      Some(protocol) if !list.contains(request.protocols, protocol) -> {
+        let _ = socket.send(
+          client,
+          http1.response_head(
+            http1.Version.Http11,
+            400,
+            [#("content-length", "0")]
+          ),
+          <<>>
+        )
+        Nil
+      }
+      _ -> {
+        let deflate = match route.compression {
+          True -> ws.negotiate_deflate(request.extensions)
+          False -> None
+        }
+        let fields = [
+          #("upgrade", "websocket"),
+          #("connection", "Upgrade"),
+          #("sec-websocket-accept", ws.accept_key(request.key))
+        ]
+        let fields = match route.protocol {
+          None -> fields
+          Some(protocol) -> [#("sec-websocket-protocol", protocol), ..fields]
+        }
+        let #(fields, reader, writer) = match deflate {
+          None -> #(
+            fields,
+            ws.reader(ws.Role.Server, max_message),
+            ws.writer(ws.Role.Server, None)
+          )
+          Some(#(config, answer)) -> #(
+            [#("sec-websocket-extensions", answer), ..fields],
+            ws.with_deflate(ws.reader(ws.Role.Server, max_message), config),
+            ws.writer(ws.Role.Server, Some(config))
+          )
+        }
+        match socket.send(
+          client,
+          http1.response_head(http1.Version.Http11, 101, fields),
+          <<>>
+        ) {
+          Error(_) -> Nil
+          Ok(_) -> {
+            let write = fn(data) { socket.send(client, data, <<>>) }
+            let pusher = match route.opened() {
+              Some(open) -> Some(otp.spawn_link(fn() { open(_pusher(write)) }))
+              None -> None
+            }
+            // The conversation may hibernate, which forgets this caller: it
+            // stops the pusher and closes the socket itself when it ends.
+            _feed(
+              _Idling(client, fn(wait) { socket.recv(client, wait) }, write),
+              reader,
+              writer,
+              bytes,
+              route,
+              False,
+              timeout,
+              fn() {
+                match pusher {
+                  Some(pid) -> otp.kill(pid)
+                  None -> Nil
+                }
+                socket.close(client)
+              }
+            )
+          }
+        }
+      }
+    }
+  }
+}
+
+_feed(
+  client: Transport,
+  reader: ws.Reader,
+  writer: ws.Writer,
+  bytes: BitArray,
+  route: Route,
+  closing: Bool,
+  timeout: Int,
+  finish: fn() -> Nil
+) -> Nil {
+  match ws.feed(reader, bytes) {
+    Error(problem) -> {
+      let _ = _send(
+        client,
+        writer,
+        [ws.CloseMessage(Some(problem.code), "invalid message")],
+        False
+      )
+      finish()
+    }
+    Ok(#(messages, reader)) -> match _messages(
+      client,
+      writer,
+      messages,
+      route,
+      closing
+    ) {
+      Error(_) -> finish()
+      Ok(#(writer, closing)) -> client.wait(timeout, fn(read) {
+        match read {
+          Error("timeout") -> {
+            let _ = _send(
+              client,
+              writer,
+              [ws.CloseMessage(Some(1001), "idle timeout")],
+              closing
+            )
+            finish()
+          }
+          Error(_) -> finish()
+          Ok(bytes) -> _feed(
+            client,
+            reader,
+            writer,
+            bytes,
+            route,
+            closing,
+            timeout,
+            finish
+          )
+        }
+      })
+    }
+  }
+}
+
+_messages(
+  client: Transport,
+  writer: ws.Writer,
+  messages: List(ws.Message),
+  route: Route,
+  closing: Bool
+) -> Result(#(ws.Writer, Bool), String) {
+  match messages {
+    [] -> Ok(#(writer, closing))
+    [message, ..rest] -> match message {
+      ws.CloseMessage(_, _) -> {
+        let _ = match closing {
+          True -> Ok(#(writer, True))
+          False -> _send(client, writer, [message], False)
+        }?
+        Error("close handshake complete")
+      }
+      ws.PingMessage(bytes) -> {
+        let #(writer, closing) = _send(
+          client,
+          writer,
+          [ws.PongMessage(bytes)],
+          closing
+        )?
+        _messages(client, writer, rest, route, closing)
+      }
+      _ -> match closing {
+        True -> _messages(client, writer, rest, route, closing)
+        False -> {
+          let #(writer, closing) = _send(
+            client,
+            writer,
+            route.on_message(message),
+            False
+          )?
+          _messages(client, writer, rest, route, closing)
+        }
+      }
+    }
+  }
+}
+
+_send(
+  client: Transport,
+  writer: ws.Writer,
+  messages: List(ws.Message),
+  closing: Bool
+) -> Result(#(ws.Writer, Bool), String) {
+  match messages {
+    [] -> Ok(#(writer, closing))
+    [message, ..rest] -> match closing && !_is_pong(message) {
+      True -> Ok(#(writer, True))
+      False -> match ws.write(writer, message, None) {
+        Error(_) -> Error("invalid application WebSocket response")
+        Ok(#(bytes, writer)) -> {
+          let _ = client.write(bytes)?
+          match message {
+            ws.CloseMessage(_, _) -> Ok(#(writer, True))
+            _ -> _send(client, writer, rest, closing)
+          }
+        }
+      }
+    }
+  }
+}
+
+_is_pong(message: ws.Message) -> Bool {
+  match message {
+    ws.PongMessage(_) -> True
+    _ -> False
+  }
+}
+
+/// An extended CONNECT answers with 200, then carries WebSocket frames in
+/// DATA. There are no HTTP/1 Upgrade/Connection/Accept fields (RFC 8441 4).
+connect_stream(
+  headers: List(#(String, String)),
+  route: Route,
+  read: fn(Int) -> Result(Incoming, String),
+  max_message: Int,
+  timeout: Int
+) -> Result(body.Stream, ws.WebsocketError) {
+  let request = ws.check_connect(headers)?
+  let _ = match route.protocol {
+    Some(protocol) if !list.contains(request.protocols, protocol) -> Error(
+      ws.WebsocketError(1002, "subprotocol was not offered")
+    )
+    _ -> Ok(Nil)
+  }?
+  let fields = match route.protocol {
+    None -> []
+    Some(protocol) -> [#("sec-websocket-protocol", protocol)]
+  }
+  let negotiated = match route.compression {
+    True -> ws.negotiate_deflate(request.extensions)
+    False -> None
+  }
+  let #(fields, reader, writer) = match negotiated {
+    None -> #(
+      fields,
+      ws.reader(ws.Role.Server, max_message),
+      ws.writer(ws.Role.Server, None)
+    )
+    Some(#(config, answer)) -> #(
+      [#("sec-websocket-extensions", answer), ..fields],
+      ws.with_deflate(ws.reader(ws.Role.Server, max_message), config),
+      ws.writer(ws.Role.Server, Some(config))
+    )
+  }
+  Ok(body.Stream(200, fields, fn(output) {
+    let write = fn(bytes) { output.send(bytes) }
+    _feed(
+      Transport(fn(wait) { _incoming(read, write, wait) }, write),
+      reader,
+      writer,
+      <<>>,
+      route,
+      False,
+      timeout,
+      fn() { Nil }
+    )
+    Ok(Nil)
+  }))
+}
+
+// Pushed frames are written as they come; the conversation reads on.
+_incoming(
+  read: fn(Int) -> Result(Incoming, String),
+  write: fn(BitArray) -> Result(Nil, String),
+  wait: Int
+) -> Result(BitArray, String) {
+  match read(wait)? {
+    Input(bytes) -> Ok(bytes)
+    Pushed(frame) -> {
+      let _ = write(frame)?
+      _incoming(read, write, wait)
+    }
+  }
+}

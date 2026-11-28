@@ -1,0 +1,527 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//// QUIC against the examples of RFC 9000 and RFC 9001's Appendix A, and the
+//// pieces of key update, Retry and session tickets that have test vectors.
+
+module quic_test
+
+import poke/should
+import pooka/bit_array
+import pooka/bit
+import pooka/int
+import pooka/list
+import whiplash/quic.{Ack, Crypto, PingFrame, StreamFrame}
+import whiplash/quic/connection
+import whiplash/quic/crypto
+import whiplash/quic/tls
+import pooka/string
+
+/// Octets written as hex digits, two to a byte; spaces are ignored.
+_hex(digits: String) -> BitArray {
+  _hex_pairs(string.graphemes(string.replace(digits, " ", "")), [])
+}
+
+_hex_pairs(rest: List(String), acc: List(BitArray)) -> BitArray {
+  match rest {
+    [high, low, ..more] -> {
+      let byte = should.be_ok(int.parse_base(high + low, 16))
+      _hex_pairs(more, list.prepend(acc, <<byte:8>>))
+    }
+    _ -> bit_array.concat(list.reverse(acc))
+  }
+}
+
+// --- RFC 9000 Appendix A.1: variable-length integers --------------------------------------
+
+test "A.1 the four example varints decode" {
+  should.equal(
+    quic.decode_varint(_hex("c2197c5eff14e88c")),
+    Ok(#(151288809941952652, <<>>))
+  )
+  should.equal(quic.decode_varint(_hex("9d7f3e7d")), Ok(#(494878333, <<>>)))
+  should.equal(quic.decode_varint(_hex("7bbd")), Ok(#(15293, <<>>)))
+  should.equal(quic.decode_varint(_hex("25")), Ok(#(37, <<>>)))
+  should.equal(quic.decode_varint(_hex("4025")), Ok(#(37, <<>>)))
+}
+
+test "A.1 varints are encoded in their shortest form" {
+  should.equal(quic.encode_varint(37), _hex("25"))
+  should.equal(quic.encode_varint(15293), _hex("7bbd"))
+  should.equal(quic.encode_varint(494878333), _hex("9d7f3e7d"))
+  should.equal(quic.encode_varint(151288809941952652), _hex("c2197c5eff14e88c"))
+}
+
+test "a truncated varint is an error" {
+  should.be_error(quic.decode_varint(_hex("9d7f")))
+  should.be_error(quic.decode_varint(<<>>))
+}
+
+// --- RFC 9000 Appendix A.2 and A.3: packet numbers ------------------------------------------
+
+test "A.2 packet numbers take the bytes twice the gap needs" {
+  should.equal(quic.packet_number_length(0xac5c02, Some(0xabe8b3)), 2)
+  should.equal(quic.packet_number_length(0xace8fe, Some(0xabe8b3)), 3)
+}
+
+test "A.3 a truncated packet number is expanded near the largest" {
+  should.equal(quic.decode_packet_number(0xa82f30ea, 0x9b32, 16), 0xa82f9b32)
+}
+
+// --- headers and frames (section 17 and 19) ---------------------------------------------------
+
+test "the invariant parts of RFC 9001 A.2's Initial packet" {
+  let header = _hex("c300000001088394c8f03e5157080000449e00000002")
+  let found = should.be_ok(quic.peek(header, 8))
+  should.equal(found.long, True)
+  should.equal(found.version, 1)
+  should.equal(found.destination, _hex("8394c8f03e515708"))
+  should.equal(found.source, <<>>)
+}
+
+test "frames survive encoding and decoding" {
+  let frames = [
+    PingFrame(),
+    Ack(10, 3, [#(0, 10)]),
+    Crypto(0, <<"client hello":utf8>>),
+    StreamFrame(0, 0, True, <<"GET":utf8>>)
+  ]
+  let bytes = bit_array.concat(list.map(frames, quic.encode_frame))
+  should.equal(quic.decode_frames(bytes), Ok(frames))
+}
+
+test "a truncated RFC 9001 CRYPTO prefix does not pretend to contain its announced bytes" {
+  let _ = should.be_error(
+    quic.decode_frames(_hex("060040f1010000ed0303ebf8fa56f129"))
+  )
+}
+
+test "stream IDs say who opened them and which way they flow" {
+  should.equal(quic.stream_kind(0), quic.StreamKind(True, True))
+  should.equal(quic.stream_kind(1), quic.StreamKind(False, True))
+  should.equal(quic.stream_kind(2), quic.StreamKind(True, False))
+  should.equal(quic.stream_kind(3), quic.StreamKind(False, False))
+}
+
+// --- RFC 9001 Appendix A.1: keys -------------------------------------------------------------
+
+test "A.1 the HkdfLabels of quic key, quic iv and quic hp" {
+  should.equal(
+    crypto.hkdf_label("quic key", <<>>, 16),
+    _hex("00100e746c7331332071756963206b657900")
+  )
+  should.equal(
+    crypto.hkdf_label("quic iv", <<>>, 12),
+    _hex("000c0d746c733133207175696320697600")
+  )
+  should.equal(
+    crypto.hkdf_label("quic hp", <<>>, 16),
+    _hex("00100d746c733133207175696320687000")
+  )
+}
+
+test "A.1 the initial secret from the client's connection ID" {
+  should.equal(
+    crypto.hkdf_extract(crypto.initial_salt(), _hex("8394c8f03e515708")),
+    _hex("7db5df06e7a69e432496adedb00851923595221596ae2ae9fb8115c1e9ed0a44")
+  )
+}
+
+test "A.1 the client's and the server's Initial keys" {
+  let #(client, server) = crypto.initial_keys(_hex("8394c8f03e515708"))
+  should.equal(client.key, _hex("1f369613dd76d5467730efcbe3b1a22d"))
+  should.equal(client.iv, _hex("fa044b2f42a3fd3b46fb255c"))
+  should.equal(client.hp, _hex("9f50449e04a0e810283a1e9933adedd2"))
+  should.equal(server.key, _hex("cf3a5331653c364c88f0f379b6067e37"))
+  should.equal(server.iv, _hex("0ac1493ca1905853b0bba03e"))
+  should.equal(server.hp, _hex("c206b8d9b9f0f37644430b490eeaa314"))
+}
+
+test "A.1 client in and server in" {
+  let initial = _hex(
+    "7db5df06e7a69e432496adedb00851923595221596ae2ae9fb8115c1e9ed0a44"
+  )
+  should.equal(
+    crypto.hkdf_expand_label(initial, "client in", <<>>, 32),
+    _hex("c00cf151ca5be075ed0ebfb5c80323c42d6b7db67881289af4008f1f6c357aea")
+  )
+  should.equal(
+    crypto.hkdf_expand_label(initial, "server in", <<>>, 32),
+    _hex("3c199828fd139efd216c155ad844cc81fb82fa8d7446fa7d78be803acdda951b")
+  )
+}
+
+// --- RFC 9001 Appendix A.2 and A.5: protection ----------------------------------------------
+
+test "A.2 header protection of the client's Initial" {
+  let #(client, _) = crypto.initial_keys(_hex("8394c8f03e515708"))
+  let mask = crypto.header_mask(
+    client,
+    _hex("d1b1c98dd7689fb8ec11d242b123dc9b")
+  )
+  should.equal(mask, _hex("437b9aec36"))
+}
+
+test "A.5 a ChaCha20-Poly1305 short header packet" {
+  let secret = _hex(
+    "9ac312a7f877468ebe69422748ad00a15443f18203a07d6060f688f30f21632b"
+  )
+  let keys = crypto.keys(crypto.Cipher.ChaCha20Poly1305, secret)
+  should.equal(
+    keys.key,
+    _hex("c6d98ff3441c3fe1b2182094f69caa2ed4b716b65488960a7a984979fb23e1c8")
+  )
+  should.equal(keys.iv, _hex("e0459b3474bdd0e44a41c144"))
+  should.equal(
+    keys.hp,
+    _hex("25a282b9e82f06f21f488917a4fc8f1b73573685608597d0efcb076b0ab7a7a4")
+  )
+  should.equal(
+    crypto.nonce(keys.iv, 654360564),
+    _hex("e0459b3474bdd0e46d417eb0")
+  )
+  should.equal(
+    crypto.header_mask(keys, _hex("5e5cd55c41f69080575d7999c25a5bfb")),
+    _hex("aefefe7d03")
+  )
+  let packet = crypto.protect(keys, _hex("4200bff4"), 3, 654360564, _hex("01"))
+  should.equal(packet, _hex("4cfe4189655e5cd55c41f69080575d7999c25a5bfb"))
+  let #(header, number, payload) = should.be_ok(
+    crypto.unprotect(keys, packet, 1, 654360563)
+  )
+  should.equal(header, _hex("4200bff4"))
+  should.equal(number, 654360564)
+  should.equal(payload, _hex("01"))
+}
+
+test "varint boundaries round trip with trailing bytes" {
+  loop value in [
+    0,
+    63,
+    64,
+    16383,
+    16384,
+    1073741823,
+    1073741824,
+    4611686018427387903
+  ] {
+    let bytes = quic.encode_varint(value)
+    should.equal(
+      quic.decode_varint(<<bytes:bits, 42, 43>>),
+      Ok(#(value, <<42, 43>>))
+    )
+    loop size in list.range(0, bit_array.byte_size(bytes)) {
+      let assert <<prefix:size(size)-bytes, _:bytes>> = bytes
+      let _ = should.be_error(quic.decode_varint(prefix))
+    }
+  }
+}
+
+test "packet numbers reconstruct across byte windows and the transport maximum" {
+  loop number in [
+    0,
+    1,
+    127,
+    128,
+    255,
+    256,
+    65535,
+    65536,
+    4294967295,
+    4294967296,
+    4611686018427387902
+  ] {
+    loop pair in [#(8, 256), #(16, 65536), #(24, 16777216), #(32, 4294967296)] {
+      let #(bits, window) = pair
+      should.equal(
+        quic.decode_packet_number(number - 1, number % window, bits),
+        number
+      )
+    }
+  }
+}
+
+test "every supported QUIC frame survives encoding and all truncated prefixes fail" {
+  let frames: List(quic.Frame) = [
+    quic.Ack(100, 5, [#(90, 100), #(50, 80), #(0, 10)]),
+    quic.AckEcn(10, 0, [#(0, 10)], 4, 5, 6),
+    quic.ResetStream(65, 300, 10000),
+    quic.StopSending(4, 123),
+    quic.Crypto(123, <<1, 2, 3>>),
+    quic.StreamFrame(5, 0, False, <<>>),
+    quic.StreamFrame(7, 800, True, <<0, 255>>),
+    quic.MaxData(100000),
+    quic.MaxStreamData(1, 65536),
+    quic.MaxStreams(True, 1152921504606846976),
+    quic.MaxStreams(False, 100),
+    quic.NewConnectionId(3, 1, <<1, 2, 3>>, <<0:size(128)>>),
+    quic.ConnectionClose(False, 7, 8, "bad frame"),
+    quic.ConnectionClose(True, 256, 0, "done"),
+    quic.OtherFrame(7, <<3, 1, 2, 3>>),
+    quic.OtherFrame(20, <<42>>),
+    quic.OtherFrame(21, <<3, 42>>),
+    quic.OtherFrame(22, <<42>>),
+    quic.OtherFrame(23, <<42>>),
+    quic.OtherFrame(25, <<1>>),
+    quic.OtherFrame(26, <<0:size(64)>>),
+    quic.OtherFrame(27, <<1:size(64)>>)
+  ]
+  loop frame in frames {
+    let bytes = quic.encode_frame(frame)
+    should.equal(quic.decode_frames(bytes), Ok([frame]))
+    loop size in list.range(1, bit_array.byte_size(bytes)) {
+      let assert <<prefix:size(size)-bytes, _:bytes>> = bytes
+      let _ = should.be_error(quic.decode_frames(prefix))
+    }
+  }
+}
+
+test "QUIC padding is grouped and lengthless STREAM consumes the packet remainder" {
+  should.equal(
+    quic.decode_frames(<<0, 0, 0, 1, 0, 0>>),
+    Ok([quic.Padding(3), PingFrame(), quic.Padding(2)])
+  )
+  should.equal(
+    quic.decode_frames(<<9, 4, 65, 66, 67>>),
+    Ok([StreamFrame(4, 0, True, <<65, 66, 67>>)])
+  )
+}
+
+test "unknown types and invalid ACK, stream limit and connection IDs are rejected" {
+  loop bytes in [
+    <<31>>,
+    <<2, 1, 0, 0, 2>>,
+    <<2, 1, 0, 1, 0, 0, 0>>,
+    <<2, 1, 0, 63, 0>>,
+    <<24, 1, 2, 1, 1, 0:size(128)>>,
+    <<24, 1, 0, 0, 0:size(128)>>,
+    <<24, 1, 0, 21, 0:size(296)>>,
+    <<18, quic.encode_varint(1152921504606846977):bits>>,
+    <<6, quic.encode_varint(4611686018427387903):bits, 1, 0>>
+  ] {
+    should.equal(should.be_error(quic.decode_frames(bytes)).code, 7)
+  }
+}
+
+test "short-header invariants and invalid connection ID lengths" {
+  should.equal(
+    quic.peek(<<0x40, 1, 2, 3, 42>>, 3),
+    Ok(quic.Invariant(False, 1, <<1, 2, 3>>, <<>>))
+  )
+  loop bytes in [
+    <<>>,
+    <<0x40, 1>>,
+    <<0xc0, 0, 0, 0, 1, 21, 0:size(168), 0>>,
+    <<0xc0, 0, 0, 0, 1, 1>>
+  ] {
+    let _ = should.be_error(quic.peek(bytes, 3))
+  }
+}
+
+test "all packet ciphers authenticate headers, packet numbers and payloads" {
+  loop cipher in [
+    crypto.Cipher.Aes128Gcm,
+    crypto.Cipher.Aes256Gcm,
+    crypto.Cipher.ChaCha20Poly1305
+  ] {
+    let size = match cipher {
+      crypto.Cipher.Aes256Gcm -> 384
+      _ -> 256
+    }
+    let keys = crypto.keys(cipher, <<0:size(size)>>)
+    let packet = crypto.protect(keys, <<0x40, 0>>, 1, 0, <<1, 0, 0>>)
+    should.equal(
+      crypto.unprotect(keys, packet, 1, -1),
+      Ok(#(<<0x40, 0>>, 0, <<1, 0, 0>>))
+    )
+    loop position in list.range(0, bit_array.byte_size(packet)) {
+      let assert <<prefix:size(position)-bytes, byte, rest:bytes>> = packet
+      let _ = should.be_error(
+        crypto.unprotect(
+          keys,
+          <<prefix:bits, bit.xor(byte, 1), rest:bits>>,
+          1,
+          -1
+        )
+      )
+    }
+    let wrong = crypto.keys(cipher, <<1:size(size)>>)
+    let _ = should.be_error(crypto.unprotect(wrong, packet, 1, -1))
+    loop size in list.range(0, bit_array.byte_size(packet)) {
+      let assert <<prefix:size(size)-bytes, _:bytes>> = packet
+      let _ = should.be_error(crypto.unprotect(keys, prefix, 1, -1))
+    }
+  }
+}
+
+test "RFC 9001 A.2 the complete 1200-byte Client Initial decrypts and reproduces exactly" {
+  let #(keys, _) = crypto.initial_keys(_hex("8394c8f03e515708"))
+  let header = _hex("c300000001088394c8f03e5157080000449e00000002")
+  let crypto_frame = _hex(
+    "060040f1010000ed0303ebf8fa56f12939b9584a3896472ec40bb863cfd3e86804fe3a47f06a2b69484c00000413011302010000c000000010000e00000b6578616d706c652e636f6dff01000100000a00080006001d0017001800100007000504616c706e000500050100000000003300260024001d00209370b2c9caa47fbabaf4559fedba753de171fa71f50f1ce15d43e994ec74d748002b0003020304000d0010000e0403050306030203080408050806002d00020101001c00024001003900320408ffffffffffffffff05048000ffff07048000ffff0801100104800075300901100f088394c8f03e51570806048000ffff"
+  )
+  let padding_bits = (1162 - bit_array.byte_size(crypto_frame)) * 8
+  let payload = <<crypto_frame:bits, 0:size(padding_bits)>>
+  let packet = _hex(
+    "c000000001088394c8f03e5157080000449e7b9aec34d1b1c98dd7689fb8ec11d242b123dc9bd8bab936b47d92ec356c0bab7df5976d27cd449f63300099f3991c260ec4c60d17b31f8429157bb35a1282a643a8d2262cad67500cadb8e7378c8eb7539ec4d4905fed1bee1fc8aafba17c750e2c7ace01e6005f80fcb7df621230c83711b39343fa028cea7f7fb5ff89eac2308249a02252155e2347b63d58c5457afd84d05dfffdb20392844ae812154682e9cf012f9021a6f0be17ddd0c2084dce25ff9b06cde535d0f920a2db1bf362c23e596d11a4f5a6cf3948838a3aec4e15daf8500a6ef69ec4e3feb6b1d98e610ac8b7ec3faf6ad760b7bad1db4ba3485e8a94dc250ae3fdb41ed15fb6a8e5eba0fc3dd60bc8e30c5c4287e53805db059ae0648db2f64264ed5e39be2e20d82df566da8dd5998ccabdae053060ae6c7b4378e846d29f37ed7b4ea9ec5d82e7961b7f25a9323851f681d582363aa5f89937f5a67258bf63ad6f1a0b1d96dbd4faddfcefc5266ba6611722395c906556be52afe3f565636ad1b17d508b73d8743eeb524be22b3dcbc2c7468d54119c7468449a13d8e3b95811a198f3491de3e7fe942b330407abf82a4ed7c1b311663ac69890f4157015853d91e923037c227a33cdd5ec281ca3f79c44546b9d90ca00f064c99e3dd97911d39fe9c5d0b23a229a234cb36186c4819e8b9c5927726632291d6a418211cc2962e20fe47feb3edf330f2c603a9d48c0fcb5699dbfe5896425c5bac4aee82e57a85aaf4e2513e4f05796b07ba2ee47d80506f8d2c25e50fd14de71e6c418559302f939b0e1abd576f279c4b2e0feb85c1f28ff18f58891ffef132eef2fa09346aee33c28eb130ff28f5b766953334113211996d20011a198e3fc433f9f2541010ae17c1bf202580f6047472fb36857fe843b19f5984009ddc324044e847a4f4a0ab34f719595de37252d6235365e9b84392b061085349d73203a4a13e96f5432ec0fd4a1ee65accdd5e3904df54c1da510b0ff20dcc0c77fcb2c0e0eb605cb0504db87632cf3d8b4dae6e705769d1de354270123cb11450efc60ac47683d7b8d0f811365565fd98c4c8eb936bcab8d069fc33bd801b03adea2e1fbc5aa463d08ca19896d2bf59a071b851e6c239052172f296bfb5e72404790a2181014f3b94a4e97d117b438130368cc39dbb2d198065ae3986547926cd2162f40a29f0c3c8745c0f50fba3852e566d44575c29d39a03f0cda721984b6f440591f355e12d439ff150aab7613499dbd49adabc8676eef023b15b65bfc5ca06948109f23f350db82123535eb8a7433bdabcb909271a6ecbcb58b936a88cd4e8f2e6ff5800175f113253d8fa9ca8885c2f552e657dc603f252e1a8e308f76f0be79e2fb8f5d5fbbe2e30ecadd220723c8c0aea8078cdfcb3868263ff8f0940054da48781893a7e49ad5aff4af300cd804a6b6279ab3ff3afb64491c85194aab760d58a606654f9f4400e8b38591356fbf6425aca26dc85244259ff2b19c41b9f96f3ca9ec1dde434da7d2d392b905ddf3d1f9af93d1af5950bd493f5aa731b4056df31bd267b6b90a079831aaf579be0a39013137aac6d404f518cfd46840647e78bfe706ca4cf5e9c5453e9f7cfd2b8b4c8d169a44e55c88d4a9a7f9474241e221af44860018ab0856972e194cd934"
+  )
+  should.equal(crypto.protect(keys, header, 4, 2, payload), packet)
+  should.equal(
+    crypto.unprotect(keys, packet, 18, -1),
+    Ok(#(header, 2, payload))
+  )
+  let frames = should.be_ok(quic.decode_frames(payload))
+  let assert [Crypto(0, hello), quic.Padding(_)] = frames
+  should.equal(bit_array.byte_size(hello), 241)
+}
+
+// --- key update, Retry and tickets ---------------------------------------------------------
+
+test "RFC 9001 A.5 the next key phase's secret is HKDF-Expand-Label quic ku" {
+  let secret = _hex(
+    "9ac312a7f877468ebe69422748ad00a15443f18203a07d6060f688f30f21632b"
+  )
+  should.equal(
+    crypto.next_secret(secret),
+    _hex("1223504755036d556342ee9361d253421a826c9ecdf3c7148684b36b714881f9")
+  )
+}
+
+test "updated keys keep the header protection key and open only their phase" {
+  let secret = <<7:size(256)>>
+  let keys = crypto.keys(crypto.Cipher.Aes128Gcm, secret)
+  let next = crypto.updated(keys, crypto.next_secret(secret))
+  should.equal(next.hp, keys.hp)
+  should.not_equal(next.key, keys.key)
+  // Key phase 1: bit 2 of the first byte.
+  let packet = crypto.protect(next, <<0x44, 5>>, 1, 5, <<1, 0, 0>>)
+  let found = should.be_ok(crypto.unmask(keys, packet, 1, 4))
+  should.equal(found.key_phase(), 1)
+  should.equal(found.number, 5)
+  should.be_error(crypto.decrypt(keys, found))
+  should.equal(crypto.decrypt(next, found), Ok(<<1, 0, 0>>))
+}
+
+test "RFC 9001 A.4 the Retry Integrity Tag" {
+  should.equal(
+    crypto.retry_tag(
+      _hex("8394c8f03e515708"),
+      _hex("ff000000010008f067a5502a4262b5746f6b656e")
+    ),
+    _hex("04a265ba2eff4d829058fb3f0f2496ba")
+  )
+}
+
+// RFC 9001 A.2's client Initial: destination 8394c8f03e515708, an empty
+// source ID, no token. Only its long header matters here.
+_client_initial() -> BitArray {
+  <<_hex("c300000001088394c8f03e5157080000449e00000002"):bits, 0:size(9424)>>
+}
+
+test "a Retry answers an Initial from a new ID, and the token comes back" {
+  should.equal(connection.initial_token(_client_initial()), Ok(<<>>))
+  let source = _hex("f067a5502a4262b5")
+  let packet = should.be_ok(
+    connection.retry(_client_initial(), source, <<"token":utf8>>)
+  )
+  let header = _hex("f0000000010008f067a5502a4262b5746f6b656e")
+  should.equal(
+    packet,
+    <<header:bits, crypto.retry_tag(_hex("8394c8f03e515708"), header):bits>>
+  )
+  // The client's Initial again, now to the new ID and with the token.
+  let again = <<_hex("c30000000108f067a5502a4262b50005746f6b656e449e00000002"):bits>>
+  should.equal(connection.initial_token(again), Ok(<<"token":utf8>>))
+  should.be_error(connection.initial_token(<<0x40, 1, 2, 3>>))
+  should.be_error(connection.retry(<<0x40, 1, 2, 3>>, source, <<>>))
+}
+
+test "session tickets open only under the key that sealed them, unaltered" {
+  let key = <<9:size(256)>>
+  let ticket = crypto.seal_ticket(key, <<"contents":utf8>>)
+  should.equal(crypto.open_ticket(key, ticket), Ok(<<"contents":utf8>>))
+  should.be_error(crypto.open_ticket(<<8:size(256)>>, ticket))
+  let assert <<first, rest:bytes>> = ticket
+  should.be_error(crypto.open_ticket(key, <<bit.xor(first, 1), rest:bits>>))
+  should.be_error(crypto.open_ticket(key, <<1, 2, 3>>))
+}
+
+_identity() -> tls.Identity {
+  should.be_ok(
+    tls.load_identity("test/support/cert.pem", "test/support/key.pem")
+  )
+}
+
+_parameter(parameters: BitArray, wanted: Int) -> Option(BitArray) {
+  match parameters {
+    <<>> -> None
+    _ -> {
+      let #(id, rest) = should.be_ok(quic.decode_varint(parameters))
+      let #(length, rest) = should.be_ok(quic.decode_varint(rest))
+      let assert <<value:bytes-size(length), more:bytes>> = rest
+      match id == wanted {
+        True -> Some(value)
+        False -> _parameter(more, wanted)
+      }
+    }
+  }
+}
+
+test "the transport parameters allow migration and four connection IDs" {
+  let #(c, _, _) = should.be_ok(
+    connection.accept(_client_initial(), _identity(), 0)
+  )
+  let parameters = connection.transport_parameters(c)
+  should.equal(_parameter(parameters, 0x0c), None)
+  should.equal(_parameter(parameters, 0x0e), Some(<<4>>))
+  should.equal(_parameter(parameters, 0x00), Some(_hex("8394c8f03e515708")))
+  should.equal(_parameter(parameters, 0x10), None)
+  should.be_true(list.contains(connection.ids(c), _hex("8394c8f03e515708")))
+  should.be_true(list.contains(connection.ids(c), connection.local_id(c)))
+}
+
+test "after a Retry the parameters name the original and the Retry's IDs" {
+  let source = _hex("f067a5502a4262b5")
+  let again = <<_hex("c30000000108f067a5502a4262b50005746f6b656e449e00000002"):bits, 0:size(
+    9408
+  )>>
+  let #(c, _, _) = should.be_ok(
+    connection.accept_retried(again, _identity(), _hex("8394c8f03e515708"), 0)
+  )
+  let parameters = connection.transport_parameters(c)
+  should.equal(_parameter(parameters, 0x00), Some(_hex("8394c8f03e515708")))
+  should.equal(_parameter(parameters, 0x10), Some(source))
+}
+
+test "no key update before the handshake is confirmed" {
+  let #(c, _, _) = should.be_ok(
+    connection.accept(_client_initial(), _identity(), 0)
+  )
+  should.equal(connection.key_phase(c), 0)
+  should.be_error(connection.update_keys(c))
+}
+
+test "probe timeouts start from RFC 9002's initial round trip of 333 ms" {
+  let #(c, _, _) = should.be_ok(
+    connection.accept(_client_initial(), _identity(), 0)
+  )
+  // 333 ms plus four times the 166 ms variation.
+  should.equal(connection.probe_timeout(c, 0), 997)
+  should.equal(connection.probe_timeout(c, 2), 1022)
+}
+
+_same_size(frame: quic.Frame) -> Nil {
+  should.equal(
+    quic.frame_size(frame),
+    bit_array.byte_size(quic.encode_frame(frame))
+  )
+}
+
+test "frame sizes are worked out without encoding, and agree with it" {
+  _same_size(StreamFrame(0, 0, False, <<1, 2, 3>>))
+  _same_size(StreamFrame(4, 70000, True, <<0:size(12000)>>))
+  _same_size(StreamFrame(16388, 1073741824, False, <<>>))
+  _same_size(Crypto(0, <<0:size(8000)>>))
+  _same_size(Crypto(70000, <<1>>))
+  _same_size(Ack(10, 0, [#(5, 10)]))
+  _same_size(PingFrame())
+}

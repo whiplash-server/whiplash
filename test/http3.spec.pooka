@@ -1,0 +1,693 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//// HTTP/3 frames, streams and QPACK against RFC 9114, 9204 and 9220.
+
+module http3_test
+
+import poke/should
+import pooka/bit_array
+import whiplash/hpack.{Field}
+import whiplash/http3.{
+  CancelPush, Data, ErrorCode, Goaway, Headers, MaxPushId, PeerSettings,
+  Request, Settings, Unknown
+}
+import pooka/list
+import whiplash/qpack
+
+/// A client's control stream: type 0x00, then an empty SETTINGS frame.
+_control() -> BitArray {
+  bit_array.append(<<0x00>>, http3.encode_frame(Settings([])))
+}
+
+/// A server that has read the client's control stream (stream 2).
+_ready() -> http3.Connection {
+  let #(connection, _) = http3.server()
+  let #(_, ready) = should.be_ok(
+    http3.receive(connection, 2, _control(), False)
+  )
+  ready
+}
+
+_get() -> BitArray {
+  qpack.encode_static([
+    Field(":method", "GET", False),
+    Field(":scheme", "https", False),
+    Field(":authority", "localhost", False),
+    Field(":path", "/hello", False)
+  ])
+}
+
+_error(connection: http3.Connection, stream: Int, bytes: BitArray) -> ErrorCode {
+  should.be_error(http3.receive(connection, stream, bytes, False)).code
+}
+
+// --- frames (section 7.2) -------------------------------------------------------------------
+
+test "frames as bytes" {
+  should.equal(
+    http3.encode_frame(Data(<<"Joe!":utf8>>)),
+    <<0x00, 0x04, "Joe!":utf8>>
+  )
+  should.equal(
+    http3.encode_frame(Settings([#(0x06, 16384)])),
+    <<0x04, 0x05, 0x06, 0x80, 0x00, 0x40, 0x00>>
+  )
+  should.equal(http3.encode_frame(Goaway(4)), <<0x07, 0x01, 0x04>>)
+}
+
+test "every frame survives encoding and decoding" {
+  loop frame in [
+    Data(<<1>>),
+    Headers(_get()),
+    CancelPush(1),
+    Settings([#(0x01, 0)]),
+    Goaway(8),
+    MaxPushId(3)
+  ] {
+    should.equal(
+      http3.decode_frame(http3.encode_frame(frame)),
+      Ok(Some(#(frame, <<>>)))
+    )
+  }
+}
+
+test "grease frames are kept, to be ignored" {
+  let assert Ok(Some(#(Unknown(0x21, <<>>), _))) = http3.decode_frame(
+    <<0x21, 0x00>>
+  )
+}
+
+test "the error codes start at 0x100" {
+  should.equal(http3.error_code(ErrorCode.NoError), 0x100)
+  should.equal(http3.error_code(ErrorCode.FrameUnexpected), 0x105)
+  should.equal(http3.error_code(ErrorCode.MissingSettings), 0x10a)
+  should.equal(http3.error_code(ErrorCode.VersionFallback), 0x110)
+}
+
+// --- the control stream (section 6.2.1) ---------------------------------------------------------
+
+test "the server's control stream opens with SETTINGS" {
+  let #(_, control) = http3.server()
+  let assert <<0x00, rest:bits>> = control
+  should.equal(
+    http3.decode_frame(rest),
+    Ok(Some(#(Settings(http3.server_settings()), <<>>)))
+  )
+}
+
+test "the client's SETTINGS is reported" {
+  let #(connection, _) = http3.server()
+  let #(events, _) = should.be_ok(
+    http3.receive(connection, 2, _control(), False)
+  )
+  should.equal(events, [PeerSettings([])])
+}
+
+test "a control stream that does not start with SETTINGS is H3_MISSING_SETTINGS" {
+  let #(connection, _) = http3.server()
+  should.equal(
+    _error(connection, 2, <<0x00, 0x07, 0x01, 0x00>>),
+    ErrorCode.MissingSettings
+  )
+}
+
+test "a second control stream is H3_STREAM_CREATION_ERROR" {
+  should.equal(_error(_ready(), 6, _control()), ErrorCode.StreamCreationError)
+}
+
+test "closing the control stream is H3_CLOSED_CRITICAL_STREAM" {
+  let problem = should.be_error(http3.receive(_ready(), 2, <<>>, True))
+  should.equal(problem.code, ErrorCode.ClosedCriticalStream)
+}
+
+test "HTTP/2 settings in HTTP/3 are H3_SETTINGS_ERROR" {
+  let #(connection, _) = http3.server()
+  let control = bit_array.append(
+    <<0x00>>,
+    http3.encode_frame(Settings([#(0x02, 0)]))
+  )
+  should.equal(_error(connection, 2, control), ErrorCode.SettingsError)
+}
+
+test "HTTP/2's frame types are H3_FRAME_UNEXPECTED" {
+  loop kind in [0x02, 0x06, 0x08, 0x09] {
+    should.equal(
+      _error(_ready(), 2, <<kind:8, 0x00>>),
+      ErrorCode.FrameUnexpected
+    )
+  }
+}
+
+// --- requests (section 4) ----------------------------------------------------------------------
+
+test "a GET on stream 0" {
+  let #(events, _) = should.be_ok(
+    http3.receive(_ready(), 0, http3.encode_frame(Headers(_get())), True)
+  )
+  let assert [Request(0, fields, True)] = events
+  should.equal(list.length(fields), 4)
+}
+
+test "DATA before HEADERS is H3_FRAME_UNEXPECTED" {
+  should.equal(
+    _error(_ready(), 0, http3.encode_frame(Data(<<1>>))),
+    ErrorCode.FrameUnexpected
+  )
+}
+
+test "SETTINGS on a request stream is H3_FRAME_UNEXPECTED" {
+  should.equal(
+    _error(_ready(), 0, http3.encode_frame(Settings([]))),
+    ErrorCode.FrameUnexpected
+  )
+}
+
+test "a request without :method is H3_MESSAGE_ERROR" {
+  let section = qpack.encode_static(
+    [Field(":scheme", "https", False), Field(":path", "/", False)]
+  )
+  should.equal(
+    _error(_ready(), 0, http3.encode_frame(Headers(section))),
+    ErrorCode.MessageError
+  )
+}
+
+test "the response: HEADERS then DATA" {
+  let assert Ok(Some(#(Headers(_), <<>>))) = http3.decode_frame(
+    http3.respond(200, [Field("content-type", "text/plain", False)])
+  )
+  should.equal(
+    http3.data(<<"Hello, Joe!":utf8>>),
+    <<0x00, 0x0b, "Hello, Joe!":utf8>>
+  )
+}
+
+// --- RFC 9220: WebSockets over HTTP/3 -----------------------------------------------------------
+
+test "an extended CONNECT is a request" {
+  let section = qpack.encode_static([
+    Field(":method", "CONNECT", False),
+    Field(":protocol", "websocket", False),
+    Field(":scheme", "https", False),
+    Field(":authority", "localhost", False),
+    Field(":path", "/chat", False),
+    Field("sec-websocket-version", "13", False)
+  ])
+  let assert [Request(0, _, False)] = should.be_ok(
+    http3.receive(_ready(), 0, http3.encode_frame(Headers(section)), False)
+  ).0
+}
+
+test "frame parsing preserves every two-part boundary and trailing frames" {
+  loop frame in [
+    Settings([#(1, 0), #(8, 1)]),
+    Headers(_get()),
+    Data(<<0, 255, 42>>),
+    Goaway(100),
+    Unknown(0x21, <<1, 2>>)
+  ] {
+    let bytes = http3.encode_frame(frame)
+    loop size in list.range(0, bit_array.byte_size(bytes)) {
+      let assert <<prefix:size(size)-bytes, _:bytes>> = bytes
+      should.equal(http3.decode_frame(prefix), Ok(None))
+    }
+    should.equal(
+      http3.decode_frame(<<bytes:bits, 42>>),
+      Ok(Some(#(frame, <<42>>)))
+    )
+  }
+}
+
+test "control stream type, frame and settings integers can arrive one byte at a time" {
+  let bytes = bit_array.append(
+    <<0>>,
+    http3.encode_frame(Settings([#(6, 16384), #(0x21, 42)]))
+  )
+  let #(events, _) = list.fold(
+    list.map(list.range(0, bit_array.byte_size(bytes)), fn(index) {
+      let assert <<_:size(index)-bytes, byte, _:bytes>> = bytes
+      byte
+    }),
+    #([], http3.server().0),
+    fn(pair, byte) {
+      let #(events, connection) = pair
+      let #(more, connection) = should.be_ok(
+        http3.receive(connection, 2, <<byte>>, False)
+      )
+      #(list.concat(events, more), connection)
+    }
+  )
+  should.equal(events, [PeerSettings([#(6, 16384), #(0x21, 42)])])
+}
+
+test "duplicate settings, invalid booleans and all reserved HTTP/2 settings are errors" {
+  loop settings in [
+    [#(1, 0), #(1, 0)],
+    [#(2, 0)],
+    [#(3, 0)],
+    [#(4, 0)],
+    [#(5, 0)],
+    [#(8, 2)],
+    [#(0x33, 2)]
+  ] {
+    let bytes = <<0, http3.encode_frame(Settings(settings)):bits>>
+    should.equal(_error(http3.server().0, 2, bytes), ErrorCode.SettingsError)
+  }
+}
+
+test "critical streams are unique and cannot be closed" {
+  loop kind in [2, 3] {
+    let #(_, connection) = should.be_ok(
+      http3.receive(_ready(), 6, <<kind>>, False)
+    )
+    should.equal(
+      _error(connection, 10, <<kind>>),
+      ErrorCode.StreamCreationError
+    )
+    should.equal(
+      should.be_error(http3.receive(connection, 6, <<>>, True)).code,
+      ErrorCode.ClosedCriticalStream
+    )
+  }
+}
+
+test "unknown unidirectional streams are discarded and client push streams are refused" {
+  let #(events, connection) = should.be_ok(
+    http3.receive(_ready(), 6, <<0x21, 1, 2>>, False)
+  )
+  should.equal(events, [])
+  let #(events, _) = should.be_ok(
+    http3.receive(connection, 6, <<0, 255>>, True)
+  )
+  should.equal(events, [])
+  should.equal(_error(_ready(), 6, <<1>>), ErrorCode.StreamCreationError)
+}
+
+test "QPACK critical streams enforce the advertised capacity and static-only encoding" {
+  let #(_, connection) = should.be_ok(
+    http3.receive(_ready(), 6, <<2, 0x20>>, False)
+  )
+  // Set Dynamic Table Capacity to 5000, beyond the 4096 advertised.
+  should.equal(
+    _error(connection, 6, <<0x3f, 0xe9, 0x26>>),
+    ErrorCode.QpackEncoderStreamError
+  )
+  // The server never inserts, so its encoder hears no acknowledgements.
+  let #(_, connection) = should.be_ok(
+    http3.receive(_ready(), 10, <<3, 0x40>>, False)
+  )
+  should.equal(_error(connection, 10, <<1>>), ErrorCode.QpackDecoderStreamError)
+  should.equal(
+    _error(_ready(), 10, <<3, 0>>),
+    ErrorCode.QpackDecoderStreamError
+  )
+}
+
+// The client's encoder stream (6): its type, a 4 KiB table, and
+// `:authority: localhost` inserted by reference to static entry 0.
+_inserts() -> BitArray {
+  <<2, qpack.encode_instruction(qpack.SetCapacity(4096)):bits, qpack.encode_instruction(
+    qpack.InsertWithNameReference(True, 0, "localhost")
+    ): bits>>
+}
+
+// A GET whose :authority is dynamic entry 0: Required Insert Count 1
+// (encoded as 2 with 128 entries at most), base 1, then relative index 0.
+_dynamic_get() -> BitArray {
+  let assert <<_, _, lines:bits>> = qpack.encode_static([
+    Field(":method", "GET", False),
+    Field(":scheme", "https", False),
+    Field(":path", "/hello", False)
+  ])
+  http3.encode_frame(Headers(<<2, 0, 0x80, lines:bits>>))
+}
+
+test "a section can use the client's dynamic table, and both are acknowledged" {
+  let #(_, connection) = should.be_ok(
+    http3.receive(_ready(), 6, _inserts(), False)
+  )
+  let #(events, connection) = should.be_ok(
+    http3.receive(connection, 0, _dynamic_get(), True)
+  )
+  let assert [Request(0, fields, True)] = events
+  should.be_true(list.contains(fields, Field(":authority", "localhost", False)))
+  // The decoder stream's type, Insert Count Increment 1, Section
+  // Acknowledgement for stream 0.
+  let #(output, connection) = http3.decoder_output(connection)
+  should.equal(output, <<3, 0x01, 0x80>>)
+  should.equal(http3.decoder_output(connection).0, <<>>)
+}
+
+test "a section waiting for an insertion is held, then decoded when it comes" {
+  let #(events, connection) = should.be_ok(
+    http3.receive(_ready(), 0, _dynamic_get(), True)
+  )
+  should.equal(events, [])
+  let #(events, connection) = should.be_ok(
+    http3.receive(connection, 6, _inserts(), False)
+  )
+  let assert [Request(0, _, True)] = events
+  let #(output, _) = http3.decoder_output(connection)
+  should.equal(output, <<3, 0x01, 0x80>>)
+}
+
+test "a blocked stream that is reset is cancelled with the encoder" {
+  let #(_, connection) = should.be_ok(
+    http3.receive(_ready(), 0, _dynamic_get(), False)
+  )
+  let connection = http3.cancel(connection, 0)
+  // Stream Cancellation for stream 0.
+  should.equal(http3.decoder_output(connection).0, <<3, 0x40>>)
+  let #(events, _) = should.be_ok(
+    http3.receive(connection, 6, _inserts(), False)
+  )
+  should.equal(events, [])
+}
+
+test "no more than 16 streams may wait for insertions" {
+  let connection = list.fold(
+    list.range(0, 16),
+    _ready(),
+    fn(connection: http3.Connection, n: Int) {
+      should.be_ok(http3.receive(connection, n * 4, _dynamic_get(), False)).1
+    }
+  )
+  should.equal(
+    _error(connection, 64, _dynamic_get()),
+    ErrorCode.QpackDecompressionFailed
+  )
+}
+
+test "request HEADERS, DATA and FIN preserve content lengths across deliveries" {
+  let section = qpack.encode_static([
+    Field(":method", "POST", False),
+    Field(":scheme", "https", False),
+    Field(":path", "/", False),
+    Field(":authority", "localhost", False),
+    Field("content-length", "3", False)
+  ])
+  let #(events, connection) = should.be_ok(
+    http3.receive(_ready(), 0, http3.encode_frame(Headers(section)), False)
+  )
+  let assert [Request(0, _, False)] = events
+  let #(events, connection) = should.be_ok(
+    http3.receive(connection, 0, http3.data(<<1, 2>>), False)
+  )
+  should.equal(events, [http3.Body(0, <<1, 2>>, False)])
+  let #(events, _) = should.be_ok(
+    http3.receive(connection, 0, http3.data(<<3>>), True)
+  )
+  should.equal(events, [http3.Body(0, <<3>>, True)])
+}
+
+test "empty FIN and trailing GREASE still report the end of a request" {
+  let #(_, connection) = should.be_ok(
+    http3.receive(_ready(), 0, http3.encode_frame(Headers(_get())), False)
+  )
+  should.equal(
+    should.be_ok(http3.receive(connection, 0, <<>>, True)).0,
+    [http3.StreamEnd(0)]
+  )
+  let bytes = bit_array.concat(
+    [
+      http3.encode_frame(Headers(_get())),
+      http3.encode_frame(Unknown(0x21, <<1>>))
+    ]
+  )
+  let assert [Request(0, _, True)] = should.be_ok(
+    http3.receive(_ready(), 0, bytes, True)
+  ).0
+}
+
+test "trailer fields are validated and FIN is observable after trailers" {
+  let #(_, connection) = should.be_ok(
+    http3.receive(_ready(), 0, http3.encode_frame(Headers(_get())), False)
+  )
+  let trailers = [Field("x-finished", "yes", False)]
+  let #(events, _) = should.be_ok(
+    http3.receive(
+      connection,
+      0,
+      http3.encode_frame(Headers(qpack.encode_static(trailers))),
+      True
+    )
+  )
+  should.equal(events, [http3.RequestTrailers(0, trailers), http3.StreamEnd(0)])
+  loop fields in [
+    [Field(":path", "/", False)],
+    [Field("content-length", "0", False)],
+    [Field("connection", "close", False)]
+  ] {
+    should.equal(
+      _error(
+        connection,
+        0,
+        http3.encode_frame(Headers(qpack.encode_static(fields)))
+      ),
+      ErrorCode.MessageError
+    )
+  }
+}
+
+test "DATA after trailers and a second trailer section are unexpected" {
+  let #(_, connection) = should.be_ok(
+    http3.receive(_ready(), 0, http3.encode_frame(Headers(_get())), False)
+  )
+  let #(_, connection) = should.be_ok(
+    http3.receive(
+      connection,
+      0,
+      http3.encode_frame(Headers(qpack.encode_static([]))),
+      False
+    )
+  )
+  should.equal(
+    _error(connection, 0, http3.data(<<1>>)),
+    ErrorCode.FrameUnexpected
+  )
+  should.equal(
+    _error(connection, 0, http3.encode_frame(Headers(qpack.encode_static([])))),
+    ErrorCode.FrameUnexpected
+  )
+}
+
+test "underlong and overlong request bodies are message errors" {
+  let fields = [
+    Field(":method", "POST", False),
+    Field(":scheme", "https", False),
+    Field(":authority", "localhost", False),
+    Field(":path", "/", False),
+    Field("content-length", "2", False)
+  ]
+  let headers = http3.encode_frame(Headers(qpack.encode_static(fields)))
+  should.equal(
+    should.be_error(http3.receive(_ready(), 0, headers, True)).code,
+    ErrorCode.MessageError
+  )
+  let #(_, connection) = should.be_ok(
+    http3.receive(_ready(), 0, headers, False)
+  )
+  should.equal(
+    _error(connection, 0, http3.data(<<1, 2, 3>>)),
+    ErrorCode.MessageError
+  )
+}
+
+test "truncated frames and requests without HEADERS are refused at FIN" {
+  should.equal(
+    should.be_error(http3.receive(_ready(), 0, <<1, 3, 0>>, True)).code,
+    ErrorCode.FrameError
+  )
+  should.equal(
+    should.be_error(http3.receive(_ready(), 0, <<>>, True)).code,
+    ErrorCode.RequestIncomplete
+  )
+}
+
+test "request field names, controls and decimal content length use shared rules" {
+  let common = [
+    Field(":method", "GET", False),
+    Field(":scheme", "https", False),
+    Field(":path", "/", False)
+  ]
+  loop field in [
+    Field("Bad", "x", False),
+    Field("bad name", "x", False),
+    Field("x", "a\r\nb", False),
+    Field("x", " leading", False),
+    Field("content-length", "+1", False),
+    Field("te", "gzip", False)
+  ] {
+    let bytes = http3.encode_frame(
+      Headers(qpack.encode_static(list.concat(common, [field])))
+    )
+    should.equal(_error(_ready(), 0, bytes), ErrorCode.MessageError)
+  }
+}
+
+test "requests can arrive out of stream ID order and independent of SETTINGS delivery" {
+  let #(connection, _) = http3.server()
+  let #(_, connection) = should.be_ok(
+    http3.receive(connection, 12, http3.encode_frame(Headers(_get())), True)
+  )
+  let assert [Request(0, _, True)] = should.be_ok(
+    http3.receive(connection, 0, http3.encode_frame(Headers(_get())), True)
+  ).0
+}
+
+test "GOAWAY identifiers cannot increase and request/control frame roles remain separate" {
+  let #(events, connection) = should.be_ok(
+    http3.receive(_ready(), 2, http3.encode_frame(Goaway(10)), False)
+  )
+  should.equal(events, [http3.PeerGoaway(10)])
+  should.equal(
+    _error(connection, 2, http3.encode_frame(Goaway(11))),
+    ErrorCode.IdError
+  )
+  should.equal(
+    _error(_ready(), 2, http3.data(<<1>>)),
+    ErrorCode.FrameUnexpected
+  )
+  should.equal(
+    _error(_ready(), 0, http3.encode_frame(Goaway(0))),
+    ErrorCode.FrameUnexpected
+  )
+}
+
+test "an https request without an authority is a message error" {
+  let fields = [
+    Field(":method", "GET", False),
+    Field(":scheme", "https", False),
+    Field(":path", "/", False)
+  ]
+  let headers = http3.encode_frame(Headers(qpack.encode_static(fields)))
+  should.equal(
+    should.be_error(http3.receive(_ready(), 0, headers, True)).code,
+    ErrorCode.MessageError
+  )
+}
+
+test "control-only frames on a request stream and long control frames are refused by their header" {
+  // CANCEL_PUSH (type 3) on a request stream, with a payload that would
+  // itself be malformed: the type decides first.
+  should.equal(
+    should.be_error(http3.receive(_ready(), 0, <<3, 2, 0, 0>>, False)).code,
+    ErrorCode.FrameUnexpected
+  )
+  // A SETTINGS frame on the control stream announcing a megabyte is not buffered.
+  should.equal(
+    should.be_error(
+      http3.receive(_ready(), 2, <<4, 0x80, 0x10, 0x00, 0x00>>, False)
+    ).code,
+    ErrorCode.ExcessiveLoad
+  )
+}
+
+test "an unknown frame on the control stream is skipped however long, across deliveries" {
+  let connection = _ready()
+  // Type 0x21 (reserved), 70,000 octets announced, sent in two pieces.
+  let #(_, connection) = should.be_ok(
+    http3.receive(
+      connection,
+      2,
+      <<0x21, 0x80, 0x01, 0x11, 0x70, 0:size(320000)>>,
+      False
+    )
+  )
+  let #(_, connection) = should.be_ok(
+    http3.receive(connection, 2, <<0:size(240000)>>, False)
+  )
+  // A GOAWAY after it is read normally.
+  let #(events, _) = should.be_ok(
+    http3.receive(connection, 2, <<7, 1, 0>>, False)
+  )
+  let assert [http3.PeerGoaway(0)] = events
+}
+
+test "a DATA frame larger than any buffer is passed on as it arrives" {
+  let connection = _ready()
+  let head = http3.encode_frame(
+    Headers(
+      qpack.encode_static(
+        [
+          Field(":method", "POST", False),
+          Field(":scheme", "https", False),
+          Field(":authority", "x", False),
+          Field(":path", "/", False)
+        ]
+      )
+    )
+  )
+  // A 3 MiB DATA frame, announced in its header and sent in three pieces.
+  let piece = <<0:size(8388608)>>
+  let #(events, connection) = should.be_ok(
+    http3.receive(
+      connection,
+      0,
+      <<head:bits, 0, 0x80, 0x30, 0x00, 0x00, piece:bits>>,
+      False
+    )
+  )
+  let assert [Request(0, _, False), http3.Body(0, first, False)] = events
+  should.equal(bit_array.byte_size(first), 1048576)
+  let #(events, connection) = should.be_ok(
+    http3.receive(connection, 0, piece, False)
+  )
+  let assert [http3.Body(0, _, False)] = events
+  let #(events, _) = should.be_ok(http3.receive(connection, 0, piece, True))
+  let assert [http3.Body(0, _, True)] = events
+}
+
+test "a stream that ends inside a streamed DATA frame is refused" {
+  let head = http3.encode_frame(
+    Headers(
+      qpack.encode_static(
+        [
+          Field(":method", "POST", False),
+          Field(":scheme", "https", False),
+          Field(":authority", "x", False),
+          Field(":path", "/", False)
+        ]
+      )
+    )
+  )
+  should.equal(
+    should.be_error(
+      http3.receive(_ready(), 0, <<head:bits, 0, 0x44, 0x00, 1, 2, 3>>, True)
+    ).code,
+    http3.ErrorCode.FrameError
+  )
+}
+
+test "payload octets inside a passed-on or skipped frame are not read as frame headers" {
+  let head = http3.encode_frame(
+    Headers(
+      qpack.encode_static(
+        [
+          Field(":method", "POST", False),
+          Field(":scheme", "https", False),
+          Field(":authority", "x", False),
+          Field(":path", "/", False)
+        ]
+      )
+    )
+  )
+  // A DATA frame of 4 octets arriving one at a time: 3 and 7 are control
+  // frame types, but here they are body.
+  let #(_, c) = should.be_ok(
+    http3.receive(_ready(), 0, <<head:bits, 0, 4>>, False)
+  )
+  let #(_, c) = should.be_ok(http3.receive(c, 0, <<3>>, False))
+  let #(_, c) = should.be_ok(http3.receive(c, 0, <<7>>, False))
+  let #(_, c) = should.be_ok(http3.receive(c, 0, <<13>>, False))
+  let #(events, _) = should.be_ok(http3.receive(c, 0, <<4>>, True))
+  let assert [http3.Body(0, <<4>>, True)] = events
+  // On the control stream, an unknown frame's payload that looks like a long
+  // SETTINGS header is dropped.
+  let #(_, c) = should.be_ok(
+    http3.receive(_ready(), 2, <<0x21, 0x40, 0x10>>, False)
+  )
+  let #(_, _) = should.be_ok(
+    http3.receive(c, 2, <<4, 0x80, 0x10, 0x00, 0x00, 0:size(88)>>, False)
+  )
+}

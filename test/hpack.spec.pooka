@@ -1,0 +1,454 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//// HPACK against its specification and other implementations. Each test
+//// names the part of RFC 7541 or of the conformance suite it covers.
+
+module hpack_test
+
+import poke/generator.{Generator}
+import poke/property
+import poke/should
+import pooka/bit_array
+import pooka/int
+import pooka/file
+import whiplash/hpack.{Field}
+import pooka/json.{Json}
+import pooka/list
+import pooka/path
+import pooka/string
+
+/// The conformance suite, vendored in test/support/hpack-test-case (MIT).
+_suite(directory: String) -> String {
+  path.join(["test", "support", "hpack-test-case", directory])
+}
+
+_fields(pairs: List(#(String, String))) -> List(Field) {
+  list.map(pairs, fn(pair: #(String, String)) { Field(pair.0, pair.1, False) })
+}
+
+// --- RFC 7541 Appendix C: the worked examples --------------------------------------
+
+test "C.1 integers: 10 and 1337 on 5 bits, 42 on 8 bits" {
+  should.equal(hpack.encode_integer(10, 5, 0), <<0x0a>>)
+  should.equal(hpack.encode_integer(1337, 5, 0), <<0x1f, 0x9a, 0x0a>>)
+  should.equal(hpack.encode_integer(42, 8, 0), <<0x2a>>)
+  should.equal(hpack.decode_integer(<<0x1f, 0x9a, 0x0a>>, 5), Ok(#(1337, <<>>)))
+}
+
+test "C.2.1 a literal field with indexing joins the dynamic table" {
+  let block = <<0x40, 0x0a, "custom-key":utf8, 0x0d, "custom-header":utf8>>
+  let #(fields, after) = should.be_ok(hpack.decode(hpack.decoder(4096), block))
+  should.equal(fields, _fields([#("custom-key", "custom-header")]))
+  should.equal(after.table.size, 55)
+}
+
+test "C.2.2 a literal field without indexing leaves the table alone" {
+  let block = <<0x04, 0x0c, "/sample/path":utf8>>
+  let #(fields, after) = should.be_ok(hpack.decode(hpack.decoder(4096), block))
+  should.equal(fields, _fields([#(":path", "/sample/path")]))
+  should.equal(after.table.size, 0)
+}
+
+test "C.2.3 a never-indexed field keeps its mark" {
+  let block = <<0x10, 0x08, "password":utf8, 0x06, "secret":utf8>>
+  let #(fields, _) = should.be_ok(hpack.decode(hpack.decoder(4096), block))
+  should.equal(fields, [Field("password", "secret", True)])
+}
+
+test "C.2.4 an indexed field from the static table" {
+  let #(fields, _) = should.be_ok(hpack.decode(hpack.decoder(4096), <<0x82>>))
+  should.equal(fields, _fields([#(":method", "GET")]))
+}
+
+test "C.4.1 a first request, Huffman-coded" {
+  let block = <<
+    0x82, 0x86, 0x84, 0x41, 0x8c, 0xf1, 0xe3, 0xc2, 0xe5, 0xf2, 0x3a, 0x6b, 0xa0,
+    0xab, 0x90, 0xf4, 0xff
+  >>
+  let #(fields, after) = should.be_ok(hpack.decode(hpack.decoder(4096), block))
+  should.equal(
+    fields,
+    _fields([
+      #(":method", "GET"),
+      #(":scheme", "http"),
+      #(":path", "/"),
+      #(":authority", "www.example.com")
+    ])
+  )
+  should.equal(
+    list.map(after.table.entries, fn(entry) {
+      #(entry.name, entry.value)
+    }),
+    [#(":authority", "www.example.com")]
+  )
+  should.equal(after.table.size, 57)
+}
+
+test "C.3 three requests share one decoder's dynamic table" {
+  let decoder = hpack.decoder(4096)
+  let #(first, decoder) = should.be_ok(
+    hpack.decode(decoder, _hex("828684410f7777772e6578616d706c652e636f6d"))
+  )
+  should.equal(
+    first,
+    _fields([
+      #(":method", "GET"),
+      #(":scheme", "http"),
+      #(":path", "/"),
+      #(":authority", "www.example.com")
+    ])
+  )
+  should.equal(decoder.table.size, 57)
+  let #(second, decoder) = should.be_ok(
+    hpack.decode(decoder, _hex("828684be58086e6f2d6361636865"))
+  )
+  should.equal(
+    list.last(second),
+    Some(Field("cache-control", "no-cache", False))
+  )
+  should.equal(decoder.table.size, 110)
+  let #(third, decoder) = should.be_ok(
+    hpack.decode(
+      decoder,
+      _hex("828785bf400a637573746f6d2d6b65790c637573746f6d2d76616c7565")
+    )
+  )
+  should.equal(
+    third,
+    _fields([
+      #(":method", "GET"),
+      #(":scheme", "https"),
+      #(":path", "/index.html"),
+      #(":authority", "www.example.com"),
+      #("custom-key", "custom-value")
+    ])
+  )
+  should.equal(decoder.table.size, 164)
+}
+
+test "C.5 three responses in a 256-octet table evict the oldest entries" {
+  let decoder = hpack.decoder(256)
+  let #(_, decoder) = should.be_ok(
+    hpack.decode(
+      decoder,
+      _hex(
+        "4803333032580770726976617465611d4d6f6e2c203231204f637420323031332032303a31333a323120474d546e1768747470733a2f2f7777772e6578616d706c652e636f6d"
+      )
+    )
+  )
+  should.equal(decoder.table.size, 222)
+  let #(second, decoder) = should.be_ok(
+    hpack.decode(decoder, _hex("4803333037c1c0bf"))
+  )
+  should.equal(list.first(second), Some(Field(":status", "307", False)))
+  should.equal(decoder.table.size, 222)
+  let #(third, decoder) = should.be_ok(
+    hpack.decode(
+      decoder,
+      _hex(
+        "88c1611d4d6f6e2c203231204f637420323031332032303a31333a323220474d54c05a04677a69707738666f6f3d4153444a4b48514b425a584f5157454f50495541585157454f49553b206d61782d6167653d333630303b2076657273696f6e3d31"
+      )
+    )
+  )
+  should.equal(
+    third,
+    _fields([
+      #(":status", "200"),
+      #("cache-control", "private"),
+      #("date", "Mon, 21 Oct 2013 20:13:22 GMT"),
+      #("location", "https://www.example.com"),
+      #("content-encoding", "gzip"),
+      #(
+        "set-cookie",
+        "foo=ASDJKHQKBZXOQWEOPIUAXQWEOIU; max-age=3600; version=1"
+      )
+    ])
+  )
+  should.equal(decoder.table.size, 215)
+}
+
+test "the static table has 61 entries" {
+  should.equal(hpack.static_entry(1), Some(#(":authority", "")))
+  should.equal(hpack.static_entry(61), Some(#("www-authenticate", "")))
+  should.equal(hpack.static_entry(62), None)
+}
+
+// --- Huffman (section 5.2, Appendix B) -----------------------------------------------
+
+test "Huffman round trip: www.example.com" {
+  let coded = <<0xf1, 0xe3, 0xc2, 0xe5, 0xf2, 0x3a, 0x6b, 0xa0, 0xab, 0x90, 0xf4, 0xff>>
+  should.equal(hpack.huffman_encode("www.example.com"), coded)
+  should.equal(hpack.huffman_decode(coded), Ok("www.example.com"))
+}
+
+test "Huffman padding: more than 7 bits, or not EOS's prefix, is an error" {
+  should.be_error(hpack.huffman_decode(<<0xf1, 0xe3, 0xff>>))
+  should.be_error(hpack.huffman_decode(<<0x00>>))
+}
+
+// --- errors (section 4 to 6) -----------------------------------------------------------
+
+test "index 0 and indexes past the tables are errors" {
+  should.be_error(hpack.decode(hpack.decoder(4096), <<0x80>>))
+  should.be_error(hpack.decode(hpack.decoder(4096), <<0xbe>>))
+}
+
+test "a table size update above the agreed maximum is an error" {
+  // 0x3f 0xe1 0x1f asks for 4097 octets.
+  should.be_error(hpack.decode(hpack.decoder(4096), <<0x3f, 0xe2, 0x1f>>))
+}
+
+test "a table size update must come first in a block" {
+  should.be_error(hpack.decode(hpack.decoder(4096), <<0x82, 0x20>>))
+}
+
+test "integers that overflow, and truncated blocks, are errors" {
+  should.be_error(
+    hpack.decode_integer(
+      <<0x1f, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x7f>>,
+      5
+    )
+  )
+  should.be_error(
+    hpack.decode(hpack.decoder(4096), <<0x40, 0x0a, "custom":utf8>>)
+  )
+}
+
+// --- the conformance suite (http2jp/hpack-test-case) -------------------------------
+
+/// Decode every case of every story in a directory, in order, sharing one
+/// decoder per story, and compare with the expected headers.
+_decode_stories(directory: String) -> Nil {
+  let stories = should.be_ok(file.list_directory(_suite(directory)))
+  loop story in list.filter(stories, fn(name: String) {
+    string.ends_with(name, ".json")
+  }) {
+    let text = should.be_ok(file.read(path.join([_suite(directory), story])))
+    let cases = should.be_some(
+      json.path(should.be_ok(json.decode(text)), ["cases"]) |> _list
+    )
+    let _ = list.fold(
+      cases,
+      hpack.decoder(4096),
+      fn(decoder: hpack.Decoder, case: Json) {
+        let wire = should.be_some(json.get(case, "wire") |> _string)
+        let block = _hex(wire)
+        let #(fields, next) = should.be_ok(hpack.decode(decoder, block))
+        should.equal(
+          list.map(fields, fn(f: Field) { #(f.name, f.value) }),
+          _expected(case)
+        )
+        next
+      }
+    )
+  }
+}
+
+/// Octets written as hex digits, two to a byte.
+_hex(digits: String) -> BitArray {
+  _hex_pairs(string.graphemes(digits), [])
+}
+
+_hex_pairs(rest: List(String), acc: List(BitArray)) -> BitArray {
+  match rest {
+    [high, low, ..more] -> {
+      let byte = should.be_ok(int.parse_base(high + low, 16))
+      _hex_pairs(more, list.prepend(acc, <<byte:8>>))
+    }
+    _ -> bit_array.concat(list.reverse(acc))
+  }
+}
+
+_list(value: Option(Json)) -> Option(List(Json)) {
+  match value {
+    Some(found) -> json.as_list(found)
+    None -> None
+  }
+}
+
+_string(value: Option(Json)) -> Option(String) {
+  match value {
+    Some(found) -> json.as_string(found)
+    None -> None
+  }
+}
+
+/// A case's headers: a list of one-entry objects, in order.
+_expected(case: Json) -> List(#(String, String)) {
+  let headers = should.be_some(json.get(case, "headers") |> _list)
+  list.flat_map(headers, fn(header: Json) {
+    list.map(
+      should.be_some(json.as_entries(header)),
+      fn(entry: #(String, Json)) {
+        #(entry.0, should.be_some(json.as_string(entry.1)))
+      }
+    )
+  })
+}
+
+test "decodes nghttp2's stories: Huffman and the dynamic table" {
+  _decode_stories("nghttp2")
+}
+
+test "decodes nghttp2's stories that change the table size" {
+  _decode_stories("nghttp2-change-table-size")
+}
+
+test "decodes swift-nio's plain-text stories" {
+  _decode_stories("swift-nio-hpack-plain-text")
+}
+
+test "encodes raw-data's stories, and decodes them back" {
+  let stories = should.be_ok(file.list_directory(_suite("raw-data")))
+  loop story in list.filter(stories, fn(name: String) {
+    string.ends_with(name, ".json")
+  }) {
+    let text = should.be_ok(file.read(path.join([_suite("raw-data"), story])))
+    let cases = should.be_some(
+      json.path(should.be_ok(json.decode(text)), ["cases"]) |> _list
+    )
+    let _ = list.fold(
+      cases,
+      #(hpack.encoder(4096), hpack.decoder(4096)),
+      fn(pair: #(hpack.Encoder, hpack.Decoder), case: Json) {
+        let fields = _fields(_expected(case))
+        let #(block, encoder) = hpack.encode(pair.0, fields)
+        let #(decoded, decoder) = should.be_ok(hpack.decode(pair.1, block))
+        should.equal(decoded, fields)
+        #(encoder, decoder)
+      }
+    )
+  }
+}
+
+test "an encoder repeats a field as one indexed octet" {
+  let fields = _fields([#(":status", "200"), #("content-type", "text/plain")])
+  let #(first, encoder) = hpack.encode(hpack.encoder(4096), fields)
+  let #(second, _) = hpack.encode(encoder, fields)
+  should.equal(second, <<0x88, 0xbe>>)
+  should.be_true(bit_array.byte_size(first) > 2)
+}
+
+test "never-indexed fields stay out of both tables" {
+  let fields = [Field("authorization", "secret", True)]
+  let #(block, encoder) = hpack.encode(hpack.encoder(4096), fields)
+  should.equal(encoder.table.size, 0)
+  let #(decoded, decoder) = should.be_ok(
+    hpack.decode(hpack.decoder(4096), block)
+  )
+  should.equal(decoded, fields)
+  should.equal(decoder.table.size, 0)
+}
+
+test "a smaller peer table size is announced at the start of the next block" {
+  let encoder = hpack.with_peer_table_size(hpack.encoder(4096), 0)
+  let #(block, _) = hpack.encode(encoder, _fields([#("x-a", "b")]))
+  let assert <<0x20, _:bits>> = block
+  let #(decoded, _) = should.be_ok(hpack.decode(hpack.decoder(4096), block))
+  should.equal(decoded, _fields([#("x-a", "b")]))
+}
+
+test "prefixed integers include QPACK's three-bit literal-name lengths" {
+  should.equal(hpack.encode_integer(8, 3, 48), <<55, 1>>)
+  should.equal(hpack.decode_integer(<<55, 1>>, 3), Ok(#(8, <<>>)))
+  loop prefix in list.range(1, 9) {
+    loop value in [0, 1, 7, 8, 127, 255, 256, 65535, 4294967295] {
+      should.equal(
+        hpack.decode_integer(hpack.encode_integer(value, prefix, 0), prefix),
+        Ok(#(value, <<>>))
+      )
+    }
+  }
+  let _ = should.be_error(hpack.decode_integer(<<0>>, 0))
+  let _ = should.be_error(hpack.decode_integer(<<0>>, 9))
+}
+
+test "dynamic table eviction counts original non-UTF-8 octets" {
+  let #(fields, decoder) = should.be_ok(
+    hpack.decode(hpack.decoder(34), <<0x40, 1, 120, 1, 0xe9>>)
+  )
+  should.equal(fields, [hpack.Field("x", "é", False)])
+  should.equal(decoder.table.size, 34)
+  let #(fields, _) = should.be_ok(hpack.decode(decoder, <<0xbe>>))
+  should.equal(fields, [hpack.Field("x", "é", False)])
+  let #(_, decoder) = should.be_ok(hpack.decode(decoder, <<0x7e, 1, 0xe9>>))
+  should.equal(decoder.table.size, 34)
+}
+
+test "decode_checked reports invalid fields, and remembers an invalid insertion" {
+  let decoder = hpack.decoder(4096)
+  // C.2.1: custom-key: custom-header, inserted, valid.
+  let #(_, decoder, valid) = should.be_ok(
+    hpack.decode_checked(
+      decoder,
+      <<0x40, 0x0a, "custom-key":utf8, 0x0d, "custom-header":utf8>>
+    )
+  )
+  should.be_true(valid)
+  // A capital in a literal name is invalid in HTTP/2, and it is inserted.
+  let #(_, decoder, valid) = should.be_ok(
+    hpack.decode_checked(decoder, <<0x40, 0x03, "X-A":utf8, 0x01, "b":utf8>>)
+  )
+  should.be_false(valid)
+  // A later block of only valid fields still asks for a full check: it could
+  // refer to the invalid entry.
+  let #(_, _, valid) = should.be_ok(hpack.decode_checked(decoder, <<0x82>>))
+  should.be_false(valid)
+  // Edge whitespace in a value is invalid too.
+  let #(_, _, valid) = should.be_ok(
+    hpack.decode_checked(
+      hpack.decoder(4096),
+      <<0x00, 0x01, "x":utf8, 0x02, " y":utf8>>
+    )
+  )
+  should.be_false(valid)
+}
+
+// --- properties --------------------------------------------------------------------------
+
+_generated_fields() -> Generator(List(Field)) {
+  let name = generator.strings(
+    ["a", "b", "c", "-", "x", "content-type", "set-cookie"],
+    4
+  )
+  let value = generator.strings(
+    ["a", "Z", "0", " ", "/", ";", "=", "é", "text/plain"],
+    12
+  )
+  let field = generator.map(
+    generator.pair(name, generator.pair(value, generator.booleans())),
+    fn(found: #(String, #(String, Bool))) {
+      Field(
+        match found.0 {
+          "" -> "x"
+          name -> name
+        },
+        found.1.0,
+        found.1.1
+      )
+    }
+  )
+  generator.list_of(field, 8)
+}
+
+test "blocks encoded in sequence decode to the same fields, with any table size" {
+  let source = generator.pair(
+    generator.list_of(_generated_fields(), 6),
+    generator.elements([0, 64, 256, 4096])
+  )
+  property.for_all(source, fn(found: #(List(List(Field)), Int)) {
+    let #(blocks, size) = found
+    let _ = list.fold(
+      blocks,
+      #(hpack.encoder(size), hpack.decoder(size)),
+      fn(pair: #(hpack.Encoder, hpack.Decoder), fields: List(Field)) {
+        let #(block, encoder) = hpack.encode(pair.0, fields)
+        let #(decoded, decoder) = should.be_ok(hpack.decode(pair.1, block))
+        should.equal(decoded, fields)
+        should.be_true(decoder.table.size <= size)
+        #(encoder, decoder)
+      }
+    )
+    Nil
+  })
+}

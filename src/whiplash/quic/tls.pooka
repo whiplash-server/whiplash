@@ -1,0 +1,908 @@
+//// A TLS 1.3 server handshake, as QUIC carries it in CRYPTO frames
+//// (RFC 8446; RFC 9001 section 4).
+////
+//// QUIC uses TLS for its handshake and keys only: no records, no
+//// ChangeCipherSpec, no middlebox compatibility. This module reads the
+//// client's hello, writes the server's flight, keeps the transcript, and
+//// runs the key schedule. The cryptographic primitives come from OTP; the
+//// messages, the transcript and the schedule are here.
+////
+//// Supported: TLS_AES_128_GCM_SHA256 with x25519, certificates signed with
+//// rsa_pss_rsae_sha256 or ecdsa_secp256r1_sha256, and resumption with the
+//// server's own session tickets (psk_dhe_ke), with 0-RTT data. A client
+//// offering no x25519 key share would need a HelloRetryRequest, which is not
+//// supported; it is refused.
+
+// SPDX-License-Identifier: Apache-2.0
+
+module tls
+
+import pooka/bit_array
+import pooka/list
+import whiplash/quic/crypto
+
+external _Otp from erlang "whiplash_quic_crypto" {
+  sha256(data: BitArray) -> BitArray
+
+  random(size: Int) -> BitArray
+
+  x25519(private: BitArray) -> #(BitArray, BitArray)
+
+  x25519_shared(peer: BitArray, private: BitArray) -> Result(BitArray, Nil)
+
+  chain(path: String) -> Result(List(BitArray), String)
+
+  signing_key(path: String) -> Result(SigningKey, String)
+
+  scheme(key: SigningKey) -> Int
+
+  sign(scheme: Int, key: SigningKey, data: BitArray) -> Result(BitArray, Nil)
+
+  verify(
+    scheme: Int,
+    certificate: BitArray,
+    data: BitArray,
+    signature: BitArray
+  ) -> Bool
+
+  hmac(hash: Int, key: BitArray, bytes: BitArray) -> BitArray
+
+  tickets() -> Nil
+
+  claim(id: BitArray, expires: Int, now: Int) -> Bool
+}
+
+/// A private key, as OTP holds it.
+class SigningKey {}
+
+/// Why a handshake failed: the TLS alert to send (RFC 8446 section 6), which
+/// QUIC carries as CRYPTO_ERROR 0x100 + alert.
+class TlsError(alert: Int, message: String)
+
+/// What the client offered.
+class ClientHello(
+  random: BitArray,
+  session_id: BitArray,
+  ciphers: List(Int),
+  server_name: Option(String),
+  protocols: List(String),
+  groups: List(Int),
+  key_shares: List(#(Int, BitArray)),
+  signatures: List(Int),
+  versions: List(Int),
+  transport_parameters: Option(BitArray),
+  psk_modes: List(Int),
+  early_data: Bool,
+  offer: Option(Offer)
+)
+
+/// A pre_shared_key offer (RFC 8446 section 4.2.11): each identity with its
+/// obfuscated ticket age, each binder, and the size of the binders list with
+/// its length prefix, which ends the ClientHello.
+class Offer(
+  identities: List(#(BitArray, Int)),
+  binders: List(BitArray),
+  binders_size: Int
+)
+
+/// A certificate chain, leaf first, its private key, and the key that seals
+/// this server's session tickets, drawn afresh when the identity is loaded.
+class Identity(
+  chain: List(BitArray),
+  key: SigningKey,
+  scheme: Int,
+  ticket_key: BitArray
+)
+
+/// The server's flight and the secrets it leads to. `initial` is the
+/// ServerHello, sent in Initial packets; `handshake` is EncryptedExtensions,
+/// Certificate, CertificateVerify and Finished, sent in Handshake packets
+/// (no Certificate or CertificateVerify when a session is resumed). Also the
+/// resumption master secret, whether a ticket resumed the session, and the
+/// client's early traffic secret when its 0-RTT data is accepted.
+class Flight(
+  initial: BitArray,
+  handshake: BitArray,
+  client_handshake: BitArray,
+  server_handshake: BitArray,
+  client_application: BitArray,
+  server_application: BitArray,
+  client_finished: BitArray,
+  protocol: String,
+  signed_hash: BitArray,
+  resumption: BitArray,
+  resumed: Bool,
+  early: Option(BitArray)
+)
+
+/// TLS 1.3, TLS_AES_128_GCM_SHA256, x25519.
+version() -> Int {
+  0x0304
+}
+
+cipher_suite() -> Int {
+  0x1301
+}
+
+group() -> Int {
+  0x001d
+}
+
+/// A certificate chain and key from PEM files.
+load_identity(certificate: String, key: String) -> Result(Identity, String) {
+  let chain = _Otp.chain(certificate)?
+  let signing = _Otp.signing_key(key)?
+  match _Otp.scheme(signing) {
+    0 -> Error("only RSA and P-256 ECDSA keys are supported")
+    scheme -> Ok(Identity(chain, signing, scheme, _Otp.random(32)))
+  }
+}
+
+// --- messages ---------------------------------------------------------------------------
+
+/// One handshake message from the front of the bytes: its type, the whole
+/// message as the transcript needs it, and the bytes after it. None while it
+/// has not fully arrived.
+next_message(bytes: BitArray) -> Option(#(Int, BitArray, BitArray)) {
+  match bytes {
+    <<kind, length:size(24), body:bytes-size(length), rest:bytes>> -> Some(
+      #(kind, <<kind, length:size(24), body:bits>>, rest)
+    )
+    _ -> None
+  }
+}
+
+/// A ClientHello handshake message, type and length included.
+parse_client_hello(message: BitArray) -> Result(ClientHello, TlsError) {
+  match message {
+    <<1, length:size(24), body:bytes-size(length)>> -> match body {
+      <<0x03, 0x03, random:bytes-size(32), id_length, rest:bytes>> -> {
+        let #(session_id, rest) = _take(rest, id_length)?
+        let #(suites, rest) = _sized(rest, 16)?
+        let #(_, rest) = _sized(rest, 8)?
+        let #(extensions, rest) = _sized(rest, 16)?
+        let _ = match rest {
+          <<>> -> Ok(Nil)
+          _ -> Error(_decode_error("bytes after the ClientHello"))
+        }?
+        let hello = ClientHello(
+          random,
+          session_id,
+          _u16s(suites, []),
+          None,
+          [],
+          [],
+          [],
+          [],
+          [],
+          None,
+          [],
+          False,
+          None
+        )
+        _extensions(extensions, hello)
+      }
+      _ -> Error(TlsError(70, "only TLS 1.3 clients are served"))
+    }
+    _ -> Error(_decode_error("not a ClientHello"))
+  }
+}
+
+_extensions(bytes: BitArray, hello: ClientHello) -> Result(
+  ClientHello,
+  TlsError
+) {
+  match bytes {
+    <<>> -> Ok(hello)
+    <<kind:size(16), length:size(16), data:bytes-size(length), rest:bytes>> -> {
+      let hello = _extension(kind, data, hello)?
+      _extensions(rest, hello)
+    }
+    _ -> Error(_decode_error("truncated extension"))
+  }
+}
+
+_extension(kind: Int, data: BitArray, h: ClientHello) -> Result(
+  ClientHello,
+  TlsError
+) {
+  match kind {
+    // server_name: a list holding one host_name.
+    0 -> match data {
+      <<_:size(16), 0, length:size(16), name:bytes-size(length), _:bits>> -> Ok(
+        ClientHello(
+          h.random,
+          h.session_id,
+          h.ciphers,
+          Some(_text(name)),
+          h.protocols,
+          h.groups,
+          h.key_shares,
+          h.signatures,
+          h.versions,
+          h.transport_parameters,
+          h.psk_modes,
+          h.early_data,
+          h.offer
+        )
+      )
+      _ -> Error(_decode_error("invalid server_name"))
+    }
+    10 -> {
+      let #(list, _) = _sized(data, 16)?
+      Ok(
+        ClientHello(
+          h.random,
+          h.session_id,
+          h.ciphers,
+          h.server_name,
+          h.protocols,
+          _u16s(list, []),
+          h.key_shares,
+          h.signatures,
+          h.versions,
+          h.transport_parameters,
+          h.psk_modes,
+          h.early_data,
+          h.offer
+        )
+      )
+    }
+    13 -> {
+      let #(list, _) = _sized(data, 16)?
+      Ok(
+        ClientHello(
+          h.random,
+          h.session_id,
+          h.ciphers,
+          h.server_name,
+          h.protocols,
+          h.groups,
+          h.key_shares,
+          _u16s(list, []),
+          h.versions,
+          h.transport_parameters,
+          h.psk_modes,
+          h.early_data,
+          h.offer
+        )
+      )
+    }
+    16 -> {
+      let #(list, _) = _sized(data, 16)?
+      Ok(
+        ClientHello(
+          h.random,
+          h.session_id,
+          h.ciphers,
+          h.server_name,
+          _protocols(list, [])?,
+          h.groups,
+          h.key_shares,
+          h.signatures,
+          h.versions,
+          h.transport_parameters,
+          h.psk_modes,
+          h.early_data,
+          h.offer
+        )
+      )
+    }
+    43 -> {
+      let #(list, _) = _sized(data, 8)?
+      Ok(
+        ClientHello(
+          h.random,
+          h.session_id,
+          h.ciphers,
+          h.server_name,
+          h.protocols,
+          h.groups,
+          h.key_shares,
+          h.signatures,
+          _u16s(list, []),
+          h.transport_parameters,
+          h.psk_modes,
+          h.early_data,
+          h.offer
+        )
+      )
+    }
+    51 -> {
+      let #(list, _) = _sized(data, 16)?
+      Ok(
+        ClientHello(
+          h.random,
+          h.session_id,
+          h.ciphers,
+          h.server_name,
+          h.protocols,
+          h.groups,
+          _shares(list, [])?,
+          h.signatures,
+          h.versions,
+          h.transport_parameters,
+          h.psk_modes,
+          h.early_data,
+          h.offer
+        )
+      )
+    }
+    0x39 -> Ok(
+      ClientHello(
+        h.random,
+        h.session_id,
+        h.ciphers,
+        h.server_name,
+        h.protocols,
+        h.groups,
+        h.key_shares,
+        h.signatures,
+        h.versions,
+        Some(data),
+        h.psk_modes,
+        h.early_data,
+        h.offer
+      )
+    )
+    // early_data
+    42 -> Ok(
+      ClientHello(
+        h.random,
+        h.session_id,
+        h.ciphers,
+        h.server_name,
+        h.protocols,
+        h.groups,
+        h.key_shares,
+        h.signatures,
+        h.versions,
+        h.transport_parameters,
+        h.psk_modes,
+        True,
+        h.offer
+      )
+    )
+    // psk_key_exchange_modes
+    45 -> {
+      let #(modes, _) = _sized(data, 8)?
+      Ok(
+        ClientHello(
+          h.random,
+          h.session_id,
+          h.ciphers,
+          h.server_name,
+          h.protocols,
+          h.groups,
+          h.key_shares,
+          h.signatures,
+          h.versions,
+          h.transport_parameters,
+          _u8s(modes, []),
+          h.early_data,
+          h.offer
+        )
+      )
+    }
+    // pre_shared_key
+    41 -> {
+      let #(identities, rest) = _sized(data, 16)?
+      let #(binders, _) = _sized(rest, 16)?
+      let offer = Offer(
+        _identities(identities, [])?,
+        _binders(binders, [])?,
+        bit_array.byte_size(rest)
+      )
+      Ok(
+        ClientHello(
+          h.random,
+          h.session_id,
+          h.ciphers,
+          h.server_name,
+          h.protocols,
+          h.groups,
+          h.key_shares,
+          h.signatures,
+          h.versions,
+          h.transport_parameters,
+          h.psk_modes,
+          h.early_data,
+          Some(offer)
+        )
+      )
+    }
+    _ -> Ok(h)
+  }
+}
+
+_identities(bytes: BitArray, acc: List(#(BitArray, Int))) -> Result(
+  List(#(BitArray, Int)),
+  TlsError
+) {
+  match bytes {
+    <<>> if acc != [] -> Ok(list.reverse(acc))
+    <<length:size(16), identity:bytes-size(length), age:size(32), rest:bytes>> if length > 0 -> _identities(
+      rest,
+      [#(identity, age), ..acc]
+    )
+    _ -> Error(_decode_error("invalid PSK identities"))
+  }
+}
+
+_binders(bytes: BitArray, acc: List(BitArray)) -> Result(
+  List(BitArray),
+  TlsError
+) {
+  match bytes {
+    <<>> if acc != [] -> Ok(list.reverse(acc))
+    <<length, binder:bytes-size(length), rest:bytes>> if length >= 32 -> _binders(
+      rest,
+      [binder, ..acc]
+    )
+    _ -> Error(_decode_error("invalid PSK binders"))
+  }
+}
+
+_u8s(bytes: BitArray, acc: List(Int)) -> List(Int) {
+  match bytes {
+    <<value, rest:bytes>> -> _u8s(rest, [value, ..acc])
+    _ -> list.reverse(acc)
+  }
+}
+
+_protocols(bytes: BitArray, acc: List(String)) -> Result(List(String), TlsError) {
+  match bytes {
+    <<>> -> Ok(list.reverse(acc))
+    <<length, name:bytes-size(length), rest:bytes>> -> _protocols(
+      rest,
+      [_text(name), ..acc]
+    )
+    _ -> Error(_decode_error("invalid ALPN list"))
+  }
+}
+
+_shares(bytes: BitArray, acc: List(#(Int, BitArray))) -> Result(
+  List(#(Int, BitArray)),
+  TlsError
+) {
+  match bytes {
+    <<>> -> Ok(list.reverse(acc))
+    <<group:size(16), length:size(16), key:bytes-size(length), rest:bytes>> -> _shares(
+      rest,
+      [#(group, key), ..acc]
+    )
+    _ -> Error(_decode_error("invalid key_share"))
+  }
+}
+
+/// A ServerHello choosing TLS 1.3, TLS_AES_128_GCM_SHA256 and x25519.
+server_hello(random: BitArray, session_id: BitArray, public: BitArray) -> BitArray {
+  _server_hello(random, session_id, public, False)
+}
+
+// With `resumed`, the ServerHello selects the client's first PSK identity.
+_server_hello(
+  random: BitArray,
+  session_id: BitArray,
+  public: BitArray,
+  resumed: Bool
+) -> BitArray {
+  let share = <<group():size(16), (bit_array.byte_size(public)):size(16), public:bits>>
+  let psk = match resumed {
+    True -> <<41:size(16), 2:size(16), 0:size(16)>>
+    False -> <<>>
+  }
+  let extensions = <<
+    51: size(16), (bit_array.byte_size(share)): size(16), share: bits,
+    43: size(16), 2: size(16), version(): size(16), psk: bits
+  >>
+  _message(2, <<
+    0x03, 0x03, random: bits,
+    (bit_array.byte_size(session_id)), session_id: bits,
+    cipher_suite(): size(16), 0,
+    (bit_array.byte_size(extensions)): size(16), extensions: bits
+  >>)
+}
+
+/// EncryptedExtensions with the chosen application protocol and QUIC's
+/// transport parameters.
+encrypted_extensions(protocol: String, transport_parameters: BitArray) -> BitArray {
+  _encrypted_extensions(protocol, transport_parameters, False)
+}
+
+// With `early`, EncryptedExtensions accepts the client's 0-RTT data.
+_encrypted_extensions(
+  protocol: String,
+  transport_parameters: BitArray,
+  early: Bool
+) -> BitArray {
+  let name = <<protocol:utf8>>
+  let alpn = <<(bit_array.byte_size(name) + 1):size(16), (
+    bit_array.byte_size(name)
+    ), name: bits>>
+  let extensions = <<
+    16: size(16), (bit_array.byte_size(alpn)): size(16), alpn: bits,
+    0x39: size(16), (bit_array.byte_size(transport_parameters)): size(16), transport_parameters: bits
+  >>
+  let extensions = match early {
+    True -> <<extensions:bits, 42:size(16), 0:size(16)>>
+    False -> extensions
+  }
+  _message(8, <<(bit_array.byte_size(extensions)):size(16), extensions:bits>>)
+}
+
+/// A Certificate message for a chain, leaf first, without extensions.
+certificate(chain: List(BitArray)) -> BitArray {
+  let entries = bit_array.concat(list.map(chain, fn(der: BitArray) {
+    <<(bit_array.byte_size(der)):size(24), der:bits, 0:size(16)>>
+  }))
+  _message(11, <<0, (bit_array.byte_size(entries)):size(24), entries:bits>>)
+}
+
+certificate_verify(scheme: Int, signature: BitArray) -> BitArray {
+  _message(
+    15,
+    <<scheme:size(16), (bit_array.byte_size(signature)):size(16), signature:bits>>
+  )
+}
+
+finished(verify_data: BitArray) -> BitArray {
+  _message(20, verify_data)
+}
+
+/// What a server signs in CertificateVerify (RFC 8446 section 4.4.3).
+certificate_verify_content(transcript_hash: BitArray) -> BitArray {
+  <<_spaces(64, <<>>):bits, "TLS 1.3, server CertificateVerify":utf8, 0, transcript_hash:bits>>
+}
+
+// Octet 0x20, `count` times: the padding that opens the signed content.
+_spaces(count: Int, acc: BitArray) -> BitArray {
+  match count {
+    0 -> acc
+    _ -> _spaces(count - 1, <<acc:bits, 32>>)
+  }
+}
+
+// --- the key schedule (RFC 8446 section 7.1) -----------------------------------------------
+
+/// SHA-256 of the transcript so far.
+transcript_hash(messages: BitArray) -> BitArray {
+  _Otp.sha256(messages)
+}
+
+/// The handshake secret from the x25519 shared secret.
+handshake_secret(shared: BitArray) -> BitArray {
+  _handshake_secret(early_secret(<<0:size(256)>>), shared)
+}
+
+/// The early secret from a pre-shared key; 32 zero bytes when there is none.
+early_secret(psk: BitArray) -> BitArray {
+  crypto.hkdf_extract(<<0:size(256)>>, psk)
+}
+
+_handshake_secret(early: BitArray, shared: BitArray) -> BitArray {
+  let derived = crypto.hkdf_expand_label(
+    early,
+    "derived",
+    _Otp.sha256(<<>>),
+    32
+  )
+  crypto.hkdf_extract(derived, shared)
+}
+
+/// The master secret that follows a handshake secret.
+master_secret(handshake: BitArray) -> BitArray {
+  let derived = crypto.hkdf_expand_label(
+    handshake,
+    "derived",
+    _Otp.sha256(<<>>),
+    32
+  )
+  crypto.hkdf_extract(derived, <<0:size(256)>>)
+}
+
+/// Derive-Secret: a labelled secret over a transcript hash.
+derive_secret(secret: BitArray, label: String, transcript_hash: BitArray) -> BitArray {
+  crypto.hkdf_expand_label(secret, label, transcript_hash, 32)
+}
+
+finished_key(traffic_secret: BitArray) -> BitArray {
+  crypto.hkdf_expand_label(traffic_secret, "finished", <<>>, 32)
+}
+
+/// A Finished message's verify_data over a transcript hash.
+verify_data(traffic_secret: BitArray, transcript_hash: BitArray) -> BitArray {
+  _Otp.hmac(256, finished_key(traffic_secret), transcript_hash)
+}
+
+/// The x25519 shared secret with a peer, from this side's private key.
+shared_secret(peer: BitArray, private: BitArray) -> Result(BitArray, TlsError) {
+  match _Otp.x25519_shared(peer, private) {
+    Ok(shared) -> Ok(shared)
+    Error(_) -> Error(TlsError(47, "invalid key share"))
+  }
+}
+
+/// A key pair, #(public, private); give a private key for a known pair, or
+/// an empty one for a fresh pair.
+key_pair(private: BitArray) -> #(BitArray, BitArray) {
+  _Otp.x25519(private)
+}
+
+// --- the server's side ------------------------------------------------------------------------
+
+/// Answer a ClientHello: check what it offers, then write the whole server
+/// flight and derive every secret up to the application keys. A ticket this
+/// identity issued resumes the session: no certificate is sent, and if the
+/// client sends 0-RTT data, the ticket is fresh and not used before, the
+/// flight's `early` secret opens it.
+respond(
+  message: BitArray,
+  identity: Identity,
+  protocols: List(String),
+  transport_parameters: BitArray,
+  now: Int
+) -> Result(Flight, TlsError) {
+  let hello = parse_client_hello(message)?
+  let _ = _require(
+    list.contains(hello.versions, version()),
+    70,
+    "TLS 1.3 was not offered"
+  )?
+  let _ = _require(
+    list.contains(hello.ciphers, cipher_suite()),
+    40,
+    "TLS_AES_128_GCM_SHA256 was not offered"
+  )?
+  let _ = _require(
+    hello.transport_parameters != None,
+    109,
+    "QUIC transport parameters are missing"
+  )?
+  let protocol = match list.find(protocols, fn(p: String) {
+    list.contains(hello.protocols, p)
+  }) {
+    Some(found) -> Ok(found)
+    None -> Error(TlsError(120, "no common application protocol"))
+  }?
+  let peer = match list.key_find(hello.key_shares, group()) {
+    Some(key) -> Ok(key)
+    None -> Error(
+      TlsError(40, "no x25519 key share (HelloRetryRequest is not supported)")
+    )
+  }?
+  let resumed = _resume(hello, message, identity, protocol, now)?
+  let early = match resumed {
+    Some(#(psk, _)) -> early_secret(psk)
+    None -> early_secret(<<0:size(256)>>)
+  }
+  let accepted = match resumed {
+    Some(#(_, True)) -> Some(
+      derive_secret(early, "c e traffic", transcript_hash(message))
+    )
+    _ -> None
+  }
+  let #(public, private) = key_pair(<<>>)
+  let shared = shared_secret(peer, private)?
+  let initial = _server_hello(
+    _Otp.random(32),
+    hello.session_id,
+    public,
+    resumed != None
+  )
+  let transcript = <<message:bits, initial:bits>>
+  let handshake = _handshake_secret(early, shared)
+  let hello_hash = transcript_hash(transcript)
+  let client_handshake = derive_secret(handshake, "c hs traffic", hello_hash)
+  let server_handshake = derive_secret(handshake, "s hs traffic", hello_hash)
+  let extensions = _encrypted_extensions(
+    protocol,
+    transport_parameters,
+    accepted != None
+  )
+  let #(authentication, signed) = match resumed {
+    Some(_) -> #(<<>>, <<>>)
+    None -> {
+      let chain = certificate(identity.chain)
+      let signed = transcript_hash(
+        <<transcript:bits, extensions:bits, chain:bits>>
+      )
+      let signature = match _Otp.sign(
+        identity.scheme,
+        identity.key,
+        certificate_verify_content(signed)
+      ) {
+        Ok(found) -> Ok(found)
+        Error(_) -> Error(TlsError(80, "could not sign CertificateVerify"))
+      }?
+      #(
+        <<chain:bits, certificate_verify(identity.scheme, signature):bits>>,
+        signed
+      )
+    }
+  }
+  let transcript = <<transcript:bits, extensions:bits, authentication:bits>>
+  let done = finished(
+    verify_data(server_handshake, transcript_hash(transcript))
+  )
+  let transcript = <<transcript:bits, done:bits>>
+  let full_hash = transcript_hash(transcript)
+  let master = master_secret(handshake)
+  let client_done = finished(verify_data(client_handshake, full_hash))
+  Ok(
+    Flight(
+      initial,
+      <<extensions:bits, authentication:bits, done:bits>>,
+      client_handshake,
+      server_handshake,
+      derive_secret(master, "c ap traffic", full_hash),
+      derive_secret(master, "s ap traffic", full_hash),
+      client_done,
+      protocol,
+      signed,
+      derive_secret(
+        master,
+        "res master",
+        transcript_hash(<<transcript:bits, client_done:bits>>)
+      ),
+      resumed != None,
+      accepted
+    )
+  )
+}
+
+// The pre-shared key of a ticket this identity issued, offered first in the
+// ClientHello with a binder that verifies, and whether its 0-RTT data can be
+// accepted (RFC 8446 sections 4.2.10 and 8): offered, with a ticket age within
+// ten seconds of the server's count, the ticket's protocol, and the ticket not
+// used for 0-RTT before. None when no ticket applies: a full handshake.
+_resume(
+  hello: ClientHello,
+  message: BitArray,
+  identity: Identity,
+  protocol: String,
+  now: Int
+) -> Result(Option(#(BitArray, Bool)), TlsError) {
+  match #(hello.offer, list.contains(hello.psk_modes, 1)) {
+    #(
+      Some(Offer([#(ticket, obfuscated), ..], [binder, ..], binders_size)),
+      True
+    ) -> match crypto.open_ticket(
+      identity.ticket_key,
+      ticket
+    ) {
+      Ok(
+        <<issued:size(64)-signed, age_add:size(32), psk:bytes-size(32), length, name:bytes-size(
+          length
+        )>>
+      ) if now - issued >= 0 && now - issued <= _ticket_lifetime() * 1000 -> {
+        let truncated_size = bit_array.byte_size(message) - binders_size
+        let assert <<truncated:bytes-size(truncated_size), _:bytes>> = message
+        let binder_key = derive_secret(
+          early_secret(psk),
+          "res binder",
+          transcript_hash(<<>>)
+        )
+        let _ = _require(
+          binder == verify_data(binder_key, transcript_hash(truncated)),
+          51,
+          "the PSK binder does not verify"
+        )?
+        let age = (obfuscated - age_add + 4294967296) % 4294967296
+        let skew = age - (now - issued)
+        let assert <<id:bytes-size(12), _:bytes>> = ticket
+        let early = hello.early_data && skew <= 10000 && skew >= -10000 && name == <<protocol:utf8>> && _Otp.claim(
+          id,
+          issued + _ticket_lifetime() * 1000,
+          now
+        )
+        Ok(Some(#(psk, early)))
+      }
+      _ -> Ok(None)
+    }
+    _ -> Ok(None)
+  }
+}
+
+// How long a session ticket may be used, in seconds.
+_ticket_lifetime() -> Int {
+  86400
+}
+
+/// Create the table that lets each ticket open 0-RTT only once. The process
+/// that calls it owns the table and should live as long as the listener;
+/// without it 0-RTT is refused.
+anti_replay() -> Nil {
+  _Otp.tickets()
+}
+
+/// A NewSessionTicket message for after the handshake (RFC 8446 section
+/// 4.6.1): a ticket valid for a day, sealed under the identity's ticket key,
+/// that lets the client resume and send 0-RTT data, as much as it likes
+/// (QUIC requires 0xffffffff, RFC 9001 section 4.6.1).
+new_session_ticket(flight: Flight, identity: Identity, now: Int) -> BitArray {
+  let nonce = <<0>>
+  let psk = crypto.hkdf_expand_label(flight.resumption, "resumption", nonce, 32)
+  let assert <<age_add:size(32)>> = _Otp.random(4)
+  let name = <<flight.protocol:utf8>>
+  let ticket = crypto.seal_ticket(
+    identity.ticket_key,
+    <<now:size(64)-signed, age_add:size(32), psk:bits, (
+      bit_array.byte_size(name)
+      ), name: bits>>
+  )
+  let extensions = <<42:size(16), 4:size(16), 0xffffffff:size(32)>>
+  _message(
+    4,
+    <<_ticket_lifetime():size(32), age_add:size(32), 1, nonce:bits, (
+      bit_array.byte_size(ticket)
+      ): size(16), ticket: bits, (bit_array.byte_size(extensions)): size(16), extensions: bits>>
+  )
+}
+
+/// Whether the client's Finished message is the one the flight expects.
+client_finished(flight: Flight, message: BitArray) -> Bool {
+  message == flight.client_finished
+}
+
+// --- helpers ----------------------------------------------------------------------------------
+
+_message(kind: Int, body: BitArray) -> BitArray {
+  <<kind, (bit_array.byte_size(body)):size(24), body:bits>>
+}
+
+_take(bytes: BitArray, size: Int) -> Result(#(BitArray, BitArray), TlsError) {
+  match bytes {
+    <<taken:bytes-size(size), rest:bytes>> -> Ok(#(taken, rest))
+    _ -> Error(_decode_error("truncated field"))
+  }
+}
+
+// A vector with a 1-, 2- or 3-octet length prefix.
+_sized(bytes: BitArray, bits: Int) -> Result(#(BitArray, BitArray), TlsError) {
+  match bytes {
+    <<length:size(bits), rest:bytes>> -> _take(rest, length)
+    _ -> Error(_decode_error("truncated vector"))
+  }
+}
+
+_u16s(bytes: BitArray, acc: List(Int)) -> List(Int) {
+  match bytes {
+    <<value:size(16), rest:bytes>> -> _u16s(rest, [value, ..acc])
+    _ -> list.reverse(acc)
+  }
+}
+
+_require(condition: Bool, alert: Int, message: String) -> Result(Nil, TlsError) {
+  match condition {
+    True -> Ok(Nil)
+    False -> Error(TlsError(alert, message))
+  }
+}
+
+_decode_error(message: String) -> TlsError {
+  TlsError(50, message)
+}
+
+_text(bytes: BitArray) -> String {
+  match bit_array.to_string(bytes) {
+    Ok(text) -> text
+    Error(_) -> ""
+  }
+}
+
+/// Whether a CertificateVerify signature over a transcript hash is valid for
+/// a DER certificate.
+verify_signature(
+  scheme: Int,
+  certificate: BitArray,
+  transcript_hash: BitArray,
+  signature: BitArray
+) -> Bool {
+  _Otp.verify(
+    scheme,
+    certificate,
+    certificate_verify_content(transcript_hash),
+    signature
+  )
+}

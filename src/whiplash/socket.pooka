@@ -1,0 +1,219 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//// The socket is an opaque handle. This bridge only asks OTP to move bytes,
+//// transfer ownership, and tell the time; HTTP and process policy live in Pooka.
+module socket
+
+import pooka/otp
+
+class Socket {}
+
+external _Tcp from erlang "whiplash_tcp" {
+  listen(address: String, port: Int) -> Result(Socket, String)
+
+  listen_tls(address: String, port: Int, certificate: String, key: String) -> Result(
+    Socket,
+    String
+  )
+
+  connect_tls(port: Int, certificate: String, protocols: List(String)) -> Result(
+    Socket,
+    String
+  )
+
+  negotiated(socket: Socket) -> Option(String)
+
+  accept(listener: Socket) -> Result(Socket, String)
+
+  connect(port: Int) -> Result(Socket, String)
+
+  recv(socket: Socket, timeout: Int) -> Result(BitArray, String)
+
+  idle(
+    socket: Socket,
+    wait: Int,
+    left: Int,
+    resume: fn(Result(BitArray, String)) -> Nil
+  ) -> Nil
+
+  doze(left: Int, resume: fn(Bool) -> Nil) -> Nil
+
+  send(socket: Socket, head: BitArray, body: BitArray) -> Result(Nil, String)
+
+  send_parts(socket: Socket, head: BitArray, parts: List(BitArray)) -> Result(
+    Nil,
+    String
+  )
+
+  send_file(socket: Socket, head: BitArray, path: String, size: Int) -> Result(
+    Nil,
+    String
+  )
+
+  credit(delta: Int) -> Int
+
+  date() -> String
+
+  transfer(socket: Socket, owner: Pid) -> Result(Nil, String)
+
+  close(socket: Socket) -> Nil
+
+  port(socket: Socket) -> Result(Int, String)
+
+  unique() -> Int
+
+  now() -> Int
+
+  passive(socket: Socket) -> Result(BitArray, String)
+
+  arm(socket: Socket) -> Result(Nil, String)
+
+  events(
+    socket: Socket,
+    data: fn(BitArray) -> m,
+    closed: fn(String) -> m,
+    exited: fn(Pid, String) -> m,
+    create: fn(
+      fn(m) -> Nil,
+      fn(Int) -> Option(m),
+      fn() -> m,
+      fn() -> Option(Pid),
+      fn(Int, m) -> otp.Timer,
+      fn(Pid, m) -> Nil
+    ) -> otp.Subject(m),
+    timer: fn(fn() -> Bool, fn() -> Option(Int)) -> otp.Timer
+  ) -> otp.Subject(m)
+}
+
+/// Listen for TCP connections on `address` (an IPv4 or IPv6 address).
+listen(address: String, port: Int) -> Result(Socket, String) {
+  _Tcp.listen(address, port)
+}
+
+accept(listener: Socket) -> Result(Socket, String) {
+  _Tcp.accept(listener)
+}
+
+connect(port: Int) -> Result(Socket, String) {
+  _Tcp.connect(port)
+}
+
+recv(socket: Socket, timeout: Int) -> Result(BitArray, String) {
+  _Tcp.recv(socket, timeout)
+}
+
+/// Wait up to `left` milliseconds for bytes, then call `resume` with what
+/// came. After `wait` quiet milliseconds the process hibernates, so an idle
+/// keep-alive connection holds little memory. Hibernation discards the call
+/// stack: this must be the caller's last call, and `resume` carries on.
+idle(
+  socket: Socket,
+  wait: Int,
+  left: Int,
+  resume: fn(Result(BitArray, String)) -> Nil
+) -> Nil {
+  _Tcp.idle(socket, wait, left, resume)
+}
+
+/// Hibernate until a message arrives or `left` milliseconds pass, then call
+/// `resume` with whether the time ran out. For a process that takes all its
+/// events from its mailbox; like `idle`, it must be the caller's last call.
+doze(left: Int, resume: fn(Bool) -> Nil) -> Nil {
+  _Tcp.doze(left, resume)
+}
+
+send(socket: Socket, head: BitArray, body: BitArray) -> Result(Nil, String) {
+  _Tcp.send(socket, head, body)
+}
+
+/// Send `head`, then each part in order, in one write without joining them.
+send_parts(socket: Socket, head: BitArray, parts: List(BitArray)) -> Result(
+  Nil,
+  String
+) {
+  _Tcp.send_parts(socket, head, parts)
+}
+
+transfer(socket: Socket, owner: Pid) -> Result(Nil, String) {
+  _Tcp.transfer(socket, owner)
+}
+
+close(socket: Socket) -> Nil {
+  _Tcp.close(socket)
+}
+
+port(socket: Socket) -> Result(Int, String) {
+  _Tcp.port(socket)
+}
+
+unique() -> Int {
+  _Tcp.unique()
+}
+
+now() -> Int {
+  _Tcp.now()
+}
+
+/// Admit one TCP delivery. Rearm only after consuming that delivery; replies
+/// from workers do not admit another packet into the connection mailbox.
+arm(socket: Socket) -> Result(Nil, String) {
+  _Tcp.arm(socket)
+}
+
+/// A typed mailbox shared by this socket's bytes, application replies, and
+/// linked-process exits. The owner must handle parent exits as well as workers.
+/// No private OTP subject representation crosses this boundary.
+events(
+  socket: Socket,
+  data: fn(BitArray) -> m,
+  closed: fn(String) -> m,
+  exited: fn(Pid, String) -> m
+) -> otp.Subject(m) {
+  _Tcp.events(socket, data, closed, exited, otp.make_subject, otp.make_timer)
+}
+
+/// TLS uses OTP ssl; certificate files and ALPN selection stay explicit.
+listen_tls(address: String, port: Int, certificate: String, key: String) -> Result(
+  Socket,
+  String
+) {
+  _Tcp.listen_tls(address, port, certificate, key)
+}
+
+/// A verified loopback TLS client, used by integration tests and fixtures.
+connect_tls(port: Int, certificate: String, protocols: List(String)) -> Result(
+  Socket,
+  String
+) {
+  _Tcp.connect_tls(port, certificate, protocols)
+}
+
+/// None is plain TCP. TLS defaults to HTTP/1.1 when ALPN was not negotiated.
+negotiated(socket: Socket) -> Option(String) {
+  _Tcp.negotiated(socket)
+}
+
+/// Return to passive reads after a streaming conversation, retaining data
+/// already delivered to this socket's mailbox (including pipelined requests).
+passive(socket: Socket) -> Result(BitArray, String) {
+  _Tcp.passive(socket)
+}
+
+/// Write a head, then a regular file through the kernel's sendfile. TLS
+/// sockets answer Error("unsupported"); stream the file instead.
+send_file(socket: Socket, head: BitArray, path: String, size: Int) -> Result(
+  Nil,
+  String
+) {
+  _Tcp.send_file(socket, head, path, size)
+}
+
+/// Add to this process's count of unacknowledged stream chunks; returns it.
+credit(delta: Int) -> Int {
+  _Tcp.credit(delta)
+}
+
+/// The current time as an HTTP date, such as "Sun, 06 Nov 1994 08:49:37 GMT".
+date() -> String {
+  _Tcp.date()
+}

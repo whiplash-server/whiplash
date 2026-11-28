@@ -1,0 +1,4144 @@
+//// One QUIC connection, from the server's side (RFC 9000, RFC 9001).
+////
+//// Sans-IO: datagrams go in with `accept` and `receive`; datagrams to send
+//// come out of `flush` and `on_timeout`; the application reads stream data
+//// from events and writes with `send`. The UDP socket, timers and routing of
+//// datagrams to connections belong to the caller.
+////
+//// What it does: the three packet number spaces with their keys, and 0-RTT
+//// packets in the 1-RTT space when the handshake accepts them; CRYPTO
+//// reassembly driving the TLS handshake (`whiplash/quic/tls`), then a session
+//// ticket; acknowledgements; round-trip estimates, loss detection by packet
+//// and time thresholds, and probe timeouts (RFC 9002 sections 5 and 6);
+//// NewReno congestion control with persistent congestion, and pacing
+//// (section 7); ordered stream data; flow control both ways (the peer's
+//// MAX_DATA and MAX_STREAM_DATA are respected, ours are raised as data is
+//// delivered, and MAX_STREAMS as client streams end); STOP_SENDING and
+//// RESET_STREAM; key updates either way (RFC 9001 section 6); connection IDs
+//// issued and retired, path validation and migration to a new client
+//// address (RFC 9000 sections 5.1, 8.2 and 9); the transport parameters of a
+//// connection that began with a Retry (`retry`, `accept_retried`);
+//// HANDSHAKE_DONE; closing. Initial and Handshake packets share datagrams
+//// where they fit, a datagram with an ack-eliciting Initial is padded to
+//// 1,200 bytes, and until the client's address is proven the server sends at
+//// most three times what it received (section 8.1).
+////
+//// Bytes given to `send` wait in the connection until flow control, the
+//// congestion window and the pacer let them go; `pending` tells the caller
+//// how much waits, so a producer can be held back.
+////
+//// Not done: the server never asks to move to a preferred address, never
+//// sends NEW_TOKEN, and keeps to 1,200-byte datagrams (no path MTU
+//// discovery). A 1-RTT packet, having no length, ends its datagram.
+
+// SPDX-License-Identifier: Apache-2.0
+
+module connection
+
+import pooka/bit_array
+import pooka/dict.{Dict}
+import pooka/list
+import pooka/int
+import whiplash/quic.{
+  Ack, AckEcn, ConnectionClose, Crypto, Frame, HandshakeDone, MaxData,
+  MaxStreamData, MaxStreams, NewConnectionId, OtherFrame, Padding, PingFrame, ResetStream,
+  StopSending, StreamFrame
+}
+import whiplash/quic/crypto
+import whiplash/quic/tls
+
+external _Otp from erlang "whiplash_quic_crypto" {
+  random(size: Int) -> BitArray
+}
+
+/// What happened on a connection.
+class Event {}
+
+/// The handshake completed: the client's Finished was verified.
+class Connected is Event {}
+
+/// The peer moved to a new address (RFC 9000 section 9): send there from now
+/// on. The connection is validating the address.
+class Migrated is Event {}
+
+/// Stream data, in order.
+class Data(stream: Int, data: BitArray, fin: Bool) is Event
+
+/// The connection is closed, by the peer or by this end.
+class Closed(code: Int, reason: String) is Event
+
+/// The peer abandoned sending on a stream (RESET_STREAM).
+class Reset(stream: Int, code: Int) is Event
+
+/// The peer asked this end to stop sending on a stream (STOP_SENDING). The
+/// connection has answered with RESET_STREAM; whatever is sent on the stream
+/// from now on is dropped, and a `send` with `fin` forgets it.
+class Stopped(stream: Int, code: Int) is Event
+
+/// One packet number space: its keys, what has been received and must be
+/// acknowledged, the CRYPTO stream in each direction, frames waiting to be
+/// sent, and frames sent but not yet acknowledged.
+class Space(
+  rx: Option(crypto.Keys),
+  tx: Option(crypto.Keys),
+  next: Int,
+  largest: Int,
+  ranges: List(#(Int, Int)),
+  ack_due: Bool,
+  crypto_in: Int,
+  crypto_held: Dict(Int, BitArray),
+  crypto_data: BitArray,
+  crypto_out: Int,
+  queue: List(Frame),
+  sent: Sent
+)
+
+/// One receiving stream: the next byte to deliver, the bytes held out of
+/// order, the limit granted to the peer, the highest byte received, and the
+/// bytes the application has consumed (-1 when delivery counts as
+/// consumption; see `manual`).
+class Incoming(
+  next: Int,
+  held: Dict(Int, #(BitArray, Bool)),
+  limit: Int,
+  highest: Int,
+  consumed: Int
+)
+
+/// Bytes waiting to be sent on one stream, the offset they start at, whether
+/// the stream ends after them, and how far the peer lets the stream go. A
+/// limit of -1 marks a stream the peer stopped: its bytes are dropped.
+class Outgoing(pending: BitArray, offset: Int, fin: Bool, limit: Int)
+
+/// The sending side of flow control: streams with bytes waiting (`order` is
+/// the round-robin), limits for streams not yet written to, the peer's
+/// connection limit and how much of it is used, and the peer's initial
+/// stream limits.
+class Sending(
+  outgoing: Dict(Int, Outgoing),
+  order: List(Int),
+  early: Dict(Int, Int),
+  peer_data: Int,
+  data_sent: Int,
+  peer_bidi: Int,
+  peer_uni: Int
+)
+
+/// NewReno: bytes in flight in 1-RTT packets, the congestion window, the
+/// slow-start threshold, and the first packet number sent after the last
+/// window reduction (losses below it do not reduce the window again).
+class Congestion(in_flight: Int, window: Int, threshold: Int, recovery: Int)
+
+/// The receiving side: this end's connection limit and the bytes counted
+/// against it, the client stream counts allowed, streams whose receiving
+/// side has ended (below the floors, or in `finished`), and the highest
+/// bidirectional stream count the client has opened.
+class Receiving(
+  data_max: Int,
+  data_received: Int,
+  bidi_max: Int,
+  uni_max: Int,
+  finished: Dict(Int, Nil),
+  bidi_floor: Int,
+  uni_floor: Int,
+  opened_bidi: Int
+)
+
+class Flow(sending: Sending, congestion: Congestion, receiving: Receiving)
+
+class Connection(
+  original: BitArray,
+  local: BitArray,
+  peer: BitArray,
+  initial: Space,
+  handshake: Space,
+  application: Space,
+  identity: tls.Identity,
+  flight: Option(tls.Flight),
+  connected: Bool,
+  closed: Bool,
+  streams: Dict(Int, Incoming),
+  flow: Flow,
+  received: Int,
+  sent_bytes: Int,
+  keys: Phases,
+  recovery: Recovery,
+  path: Path
+)
+
+/// Packets sent in one space and not yet acknowledged or declared lost, by
+/// packet number: when each was sent, its size, and its frames. Numbers below
+/// `oldest` are all settled, so acknowledgement and loss detection walk only
+/// what is still in flight. Also the largest number the peer acknowledged
+/// (-1 before any), when the last ack-eliciting packet went (-1 before any),
+/// and when the next packet would be declared lost by time (-1 for none).
+class Sent(
+  packets: Dict(Int, #(Int, Int, List(Frame))),
+  oldest: Int,
+  acked: Int,
+  last: Int,
+  loss_at: Int
+)
+
+/// Key update for 1-RTT packets (RFC 9001 section 6): the current key phase
+/// bit, the secrets of the current phase, the peer's keys for the next phase
+/// (ready before it updates) and for the previous one (for late packets), the
+/// first packet number received in this phase (-1 until one arrives), the
+/// first packet number sent in it, whether one of those was acknowledged,
+/// without which this end may not update again, and the keys of the client's
+/// 0-RTT packets while they are accepted.
+class Phases(
+  phase: Int,
+  rx_secret: BitArray,
+  tx_secret: BitArray,
+  next_rx: Option(crypto.Keys),
+  previous_rx: Option(crypto.Keys),
+  rx_since: Int,
+  tx_since: Int,
+  confirmed: Bool,
+  early: Option(crypto.Keys)
+)
+
+/// Round-trip estimates and probe timeouts (RFC 9002 sections 5 and 6), in
+/// milliseconds: the latest sample, the smoothed estimate, its variation, the
+/// minimum seen, and whether any sample was taken; how many probe timeouts
+/// passed without an acknowledgement; the peer's max_ack_delay and
+/// ack_delay_exponent; probe packets owed that may exceed the congestion
+/// window; and the pacer's bytes in hand and when it last refilled.
+class Recovery(
+  latest: Int,
+  smoothed: Int,
+  variance: Int,
+  minimum: Int,
+  sampled: Bool,
+  pto_count: Int,
+  max_ack_delay: Int,
+  ack_exponent: Int,
+  probes: Int,
+  tokens: Int,
+  refilled: Int
+)
+
+/// The network path and connection IDs (RFC 9000 sections 5.1, 8 and 9):
+/// whether the peer's address is validated, the PATH_CHALLENGE data awaiting
+/// a response, this end's connection IDs by sequence number and the next
+/// sequence to issue, the peer's IDs by
+/// sequence and the sequence of the one in use, how many IDs the peer accepts,
+/// the original destination ID when the client came back after a Retry, and
+/// whether the datagram being read carried the peer's newest packet that is
+/// not only probing. Then path MTU discovery (RFC 9000 section 14.3): the
+/// largest datagram known to get through, the packet number of a probe in
+/// flight (-1 for none), and the size to probe next (0 when done).
+class Path(
+  validated: Bool,
+  challenge: Option(BitArray),
+  ids: Dict(Int, BitArray),
+  issued: Int,
+  peer_ids: Dict(Int, BitArray),
+  peer_sequence: Int,
+  peer_limit: Int,
+  retried: Option(BitArray),
+  newest: Bool,
+  mtu: Int,
+  probe: Int,
+  probing: Int
+)
+
+// Windows this end grants, per stream and per connection, and the client
+// streams of each kind allowed at once.
+_stream_window() -> Int {
+  1048576
+}
+
+_data_window() -> Int {
+  16777216
+}
+
+_stream_count() -> Int {
+  100
+}
+
+_minimum_window() -> Int {
+  2400
+}
+
+_quotient(dividend: Int, divisor: Int) -> Int {
+  match int.divide(dividend, divisor) {
+    Ok(value) -> value
+    Error(_) -> 0
+  }
+}
+
+_flow() -> Flow {
+  Flow(
+    Sending(dict.empty(), [], dict.empty(), 0, 0, 0, 0),
+    Congestion(0, 12000, 4611686018427387904, 0),
+    Receiving(
+      _data_window(),
+      0,
+      _stream_count(),
+      _stream_count(),
+      dict.empty(),
+      0,
+      0,
+      0
+    )
+  )
+}
+
+_space(rx: Option(crypto.Keys), tx: Option(crypto.Keys)) -> Space {
+  Space(rx, tx, 0, -1, [], False, 0, dict.empty(), <<>>, 0, [], _no_sent(0))
+}
+
+_no_sent(next: Int) -> Sent {
+  Sent(dict.empty(), next, -1, -1, -1)
+}
+
+/// A connection for a client's first Initial datagram, and what it leads to.
+accept(datagram: BitArray, identity: tls.Identity, now: Int) -> Result(
+  #(Connection, List(Event), List(BitArray)),
+  quic.QuicError
+) {
+  _accept(datagram, identity, None, False, now)
+}
+
+/// `accept` for a client whose Initial carried a token this server gave it
+/// with NEW_TOKEN on an earlier connection: its address is already proven, so
+/// nothing limits what the server sends it, and no Retry is needed.
+accept_validated(datagram: BitArray, identity: tls.Identity, now: Int) -> Result(
+  #(Connection, List(Event), List(BitArray)),
+  quic.QuicError
+) {
+  _accept(datagram, identity, None, True, now)
+}
+
+/// Give the client a token for its next connection (NEW_TOKEN, RFC 9000
+/// section 8.1.3), sent in 1-RTT packets.
+send_token(connection: Connection, token: BitArray) -> Connection {
+  _queue(
+    connection,
+    [
+      OtherFrame(
+        7,
+        <<quic.encode_varint(bit_array.byte_size(token)):bits, token:bits>>
+      ),
+    ]
+  )
+}
+
+/// `accept` for a client that came back with the token of a Retry: `original`
+/// is the destination ID of its very first Initial, which the token carries.
+/// Its address is proven, so nothing limits what the server sends it.
+accept_retried(
+  datagram: BitArray,
+  identity: tls.Identity,
+  original: BitArray,
+  now: Int
+) -> Result(#(Connection, List(Event), List(BitArray)), quic.QuicError) {
+  _accept(datagram, identity, Some(original), False, now)
+}
+
+_accept(
+  datagram: BitArray,
+  identity: tls.Identity,
+  retried: Option(BitArray),
+  validated: Bool,
+  now: Int
+) -> Result(#(Connection, List(Event), List(BitArray)), quic.QuicError) {
+  match datagram {
+    <<1:size(1), 1:size(1), 0:size(2), _:size(4), 1:size(32), dl, dcid:bytes-size(
+      dl
+      ), sl, scid: bytes - size(sl), _: bits>> -> match bit_array.byte_size(
+      datagram
+    ) >= 1200 && dl >= 8 {
+      False -> Error(
+        quic.QuicError(
+          10,
+          "a client's first Initial must be padded to 1200 bytes"
+        )
+      )
+      True -> {
+        let #(client, server) = crypto.initial_keys(dcid)
+        let local = _Otp.random(8)
+        let path = Path(
+          retried != None || validated,
+          None,
+          dict.from_list([#(0, local)]),
+          1,
+          dict.from_list([#(0, scid)]),
+          0,
+          2,
+          retried,
+          False,
+          1200,
+          -1,
+          _next_probe(1200)
+        )
+        let connection = Connection(
+          dcid,
+          local,
+          scid,
+          _space(Some(client), Some(server)),
+          _space(None, None),
+          _space(None, None),
+          identity,
+          None,
+          False,
+          False,
+          dict.empty(),
+          _flow(),
+          0,
+          0,
+          Phases(0, <<>>, <<>>, None, None, -1, 0, False, None),
+          Recovery(0, 333, 166, 0, False, 0, 25, 3, 0, _burst(), now),
+          path
+        )
+        receive(connection, datagram, now)
+      }
+    }
+    _ -> Error(quic.QuicError(10, "not a QUIC version 1 Initial"))
+  }
+}
+
+/// Refuse a client's Initial with CONNECTION_CLOSE in an Initial packet, as
+/// for a Retry token that does not check out (INVALID_TOKEN, 0x0b). Returns
+/// the datagrams to send; an error when the datagram is no Initial.
+refuse(
+  datagram: BitArray,
+  identity: tls.Identity,
+  code: Int,
+  reason: String,
+  now: Int
+) -> Result(List(BitArray), Nil) {
+  match datagram {
+    <<1:size(1), 1:size(1), 0:size(2), _:size(4), 1:size(32), dl, dcid:bytes-size(
+      dl
+      ), sl, scid: bytes - size(sl), _: bits>> -> {
+      let #(client, server) = crypto.initial_keys(dcid)
+      let local = _Otp.random(8)
+      let connection = Connection(
+        dcid,
+        local,
+        scid,
+        _space(Some(client), Some(server)),
+        _space(None, None),
+        _space(None, None),
+        identity,
+        None,
+        False,
+        False,
+        dict.empty(),
+        _flow(),
+        bit_array.byte_size(datagram),
+        0,
+        Phases(0, <<>>, <<>>, None, None, -1, 0, False, None),
+        Recovery(0, 333, 166, 0, False, 0, 25, 3, 0, _burst(), now),
+        Path(
+          False,
+          None,
+          dict.from_list([#(0, local)]),
+          1,
+          dict.from_list([#(0, scid)]),
+          0,
+          2,
+          None,
+          False,
+          1200,
+          -1,
+          0
+        )
+      )
+      let #(out, _) = close(connection, code, reason, now)
+      Ok(out)
+    }
+    _ -> Error(Nil)
+  }
+}
+
+/// The token of a client's Initial packet (RFC 9000 section 17.2.2); empty
+/// when it has none. An error when the datagram is no Initial.
+initial_token(datagram: BitArray) -> Result(BitArray, Nil) {
+  match datagram {
+    <<1:size(1), 1:size(1), 0:size(2), _:size(4), 1:size(32), dl, _:bytes-size(
+      dl
+      ), sl, _: bytes - size(sl), rest: bytes>> -> match quic.decode_varint(
+      rest
+    ) {
+      Ok(#(length, more)) -> match more {
+        <<token:bytes-size(length), _:bytes>> -> Ok(token)
+        _ -> Error(Nil)
+      }
+      Error(_) -> Error(Nil)
+    }
+    _ -> Error(Nil)
+  }
+}
+
+/// A Retry packet answering a client's Initial (RFC 9000 section 17.2.5),
+/// from the new connection ID `source` and carrying `token`, with its
+/// integrity tag. The client sends its Initial again, to `source`, with the
+/// token; an error when the datagram is no Initial.
+///
+/// ```pooka
+/// let assert Ok(packet) = connection.retry(datagram, id, token)
+/// ```
+retry(datagram: BitArray, source: BitArray, token: BitArray) -> Result(
+  BitArray,
+  Nil
+) {
+  match datagram {
+    <<1:size(1), 1:size(1), 0:size(2), _:size(4), 1:size(32), dl, dcid:bytes-size(
+      dl
+      ), sl, scid: bytes - size(sl), _: bits>> -> {
+      let packet = <<0xf0, 1:size(32), sl, scid:bits, (
+        bit_array.byte_size(source)
+        ), source: bits, token: bits>>
+      Ok(<<packet:bits, crypto.retry_tag(dcid, packet):bits>>)
+    }
+    _ -> Error(Nil)
+  }
+}
+
+/// This end's connection ID: route datagrams carrying it here.
+local_id(connection: Connection) -> BitArray {
+  connection.local
+}
+
+/// Every connection ID that routes to this connection: the client's original
+/// destination ID and each ID this end has issued and the peer not retired.
+/// It changes as the peer retires IDs and new ones replace them.
+ids(connection: Connection) -> List(BitArray) {
+  [connection.original, ..connection.path.ids.values()]
+}
+
+/// The client's original destination ID, which routes its first packets.
+original_id(connection: Connection) -> BitArray {
+  connection.original
+}
+
+is_closed(connection: Connection) -> Bool {
+  connection.closed
+}
+
+/// Read a datagram: every packet in it, every frame in each packet. Returns
+/// the events and the datagrams to send now.
+receive(connection: Connection, datagram: BitArray, now: Int) -> Result(
+  #(Connection, List(Event), List(BitArray)),
+  quic.QuicError
+) {
+  receive_from(connection, datagram, False, now)
+}
+
+/// `receive`, saying whether the datagram came from an address other than
+/// the one this end sends to. The datagrams returned belong to the address it
+/// came from; a PATH_RESPONSE must go back where its challenge came from. When
+/// it carries the peer's newest packet that is not only probing, the peer has
+/// moved (RFC 9000 section 9): the events include `Migrated`, everything goes
+/// to the new address from then on, and the connection validates it, sending
+/// at most three times what arrives from it until it answers.
+///
+/// ```pooka
+/// let moved = from != address
+/// let assert Ok(#(c, events, out)) = connection.receive_from(c, datagram, moved, now)
+/// ```
+receive_from(
+  connection: Connection,
+  datagram: BitArray,
+  moved: Bool,
+  now: Int
+) -> Result(#(Connection, List(Event), List(BitArray)), quic.QuicError) {
+  let size = bit_array.byte_size(datagram)
+  let connection = _newest(_count_received(connection, size), False)
+  let #(connection, events) = _packets(connection, datagram, [], moved, now)
+  let #(connection, events) = match moved && connection.path.newest && !connection.closed {
+    True -> #(_migrate(connection, size), [Migrated(), ..events])
+    False -> #(connection, events)
+  }
+  let #(out, connection) = flush(connection, now)
+  Ok(#(connection, list.reverse(events), out))
+}
+
+// --- reading packets ----------------------------------------------------------------------
+
+_packets(
+  connection: Connection,
+  bytes: BitArray,
+  events: List(Event),
+  moved: Bool,
+  now: Int
+) -> #(Connection, List(Event)) {
+  match connection.closed {
+    True -> #(connection, events)
+    False -> match bytes {
+      <<1:size(1), 1:size(1), kind:size(2), _:size(4), _:size(32), dl, _:bytes-size(
+        dl
+        ), sl, _: bytes - size(sl), rest: bytes>> -> {
+        let prefix = 7 + dl + sl
+        let after_token = match kind {
+          0 -> match quic.decode_varint(rest) {
+            Ok(#(length, more)) -> match more {
+              <<_:bytes-size(length), after:bytes>> -> Some(
+                #(bit_array.byte_size(rest) - bit_array.byte_size(after), after)
+              )
+              _ -> None
+            }
+            Error(_) -> None
+          }
+          _ -> Some(#(0, rest))
+        }
+        match after_token {
+          None -> #(connection, events)
+          Some(#(token_size, rest)) -> match quic.decode_varint(rest) {
+            Error(_) -> #(connection, events)
+            Ok(#(length, after)) -> {
+              let length_size = bit_array.byte_size(rest) - bit_array.byte_size(
+                after
+              )
+              let pn_offset = prefix + token_size + length_size
+              let total = pn_offset + length
+              match bytes {
+                <<packet:bytes-size(total), next:bytes>> -> {
+                  let #(connection, events) = match kind {
+                    0 -> _packet(connection, 0, packet, pn_offset, events, now)
+                    // 0-RTT: the 1-RTT packet number space, early keys.
+                    1 -> _packet(connection, 3, packet, pn_offset, events, now)
+                    2 -> _packet(connection, 1, packet, pn_offset, events, now)
+                    _ -> #(connection, events)
+                  }
+                  _packets(connection, next, events, moved, now)
+                }
+                _ -> #(connection, events)
+              }
+            }
+          }
+        }
+      }
+      <<0:size(1), 1:size(1), _:bits>> -> _packet(
+        connection,
+        2,
+        bytes,
+        1 + bit_array.byte_size(connection.local),
+        events,
+        now
+      )
+      _ -> #(connection, events)
+    }
+  }
+}
+
+_packet(
+  connection: Connection,
+  id: Int,
+  packet: BitArray,
+  pn_offset: Int,
+  events: List(Event),
+  now: Int
+) -> #(Connection, List(Event)) {
+  let space = _get(connection, id)
+  let keys = match id {
+    3 -> connection.keys.early
+    _ -> space.rx
+  }
+  match keys {
+    None -> #(connection, events)
+    Some(keys) -> match _open(connection, id, keys, packet, pn_offset) {
+      Error(_) -> #(connection, events)
+      Ok(#(_, _, _, False)) -> _close(
+        connection,
+        0x0a,
+        "reserved header bits are set",
+        events
+      )
+      Ok(#(connection, number, payload, True)) -> match quic.decode_frames(
+        payload
+      ) {
+        Error(problem) -> _close(
+          connection,
+          problem.code,
+          problem.message,
+          events
+        )
+        Ok([]) -> _close(connection, 0x0a, "a packet without frames", events)
+        Ok(frames) if id < 2 && !list.all(frames, _early_frame) -> _close(
+          connection,
+          0x0a,
+          "a frame not allowed in Initial or Handshake packets",
+          events
+        )
+        Ok(frames) if id == 3 && !list.all(frames, _zero_rtt_frame) -> _close(
+          connection,
+          0x0a,
+          "a frame not allowed in 0-RTT packets",
+          events
+        )
+        Ok(frames) -> {
+          // A Handshake packet proves the client's address (RFC 9000
+          // section 8.1).
+          let connection = match id {
+            1 -> _validated(connection)
+            _ -> connection
+          }
+          let space = _get(connection, id)
+          let newest = number > space.largest && !list.all(frames, _probing)
+          let eliciting = list.any(frames, _eliciting)
+          let space = _received(space, number, eliciting)
+          let connection = _set(connection, id, space)
+          let #(connection, events) = _frames(
+            connection,
+            id,
+            frames,
+            events,
+            now
+          )
+          match id == 2 && newest {
+            True -> #(_newest(connection, True), events)
+            False -> #(connection, events)
+          }
+        }
+      }
+    }
+  }
+}
+
+// Probing frames (RFC 9000 section 9.1): a packet of only these does not
+// move the connection to the address it came from.
+_probing(frame: Frame) -> Bool {
+  match frame {
+    Padding(_) -> True
+    NewConnectionId(_, _, _, _) -> True
+    OtherFrame(kind, _) -> kind == 26 || kind == 27
+    _ -> False
+  }
+}
+
+// Open a packet. A 1-RTT packet whose key phase differs from the current one
+// is either late, from the previous phase, or the peer's key update: the next
+// keys open it and both directions move to the next phase (RFC 9001
+// section 6.2).
+_open(
+  connection: Connection,
+  id: Int,
+  keys: crypto.Keys,
+  packet: BitArray,
+  pn_offset: Int
+) -> Result(#(Connection, Int, BitArray, Bool), Nil) {
+  let space = _get(connection, id)
+  let found = crypto.unmask(keys, packet, pn_offset, space.largest)?
+  let p = connection.keys
+  match id == 2 && found.key_phase() != p.phase {
+    False -> {
+      let payload = crypto.decrypt(keys, found)?
+      let connection = match id == 2 && p.rx_since < 0 {
+        True -> _with_phases(
+          connection,
+          Phases(
+            p.phase,
+            p.rx_secret,
+            p.tx_secret,
+            p.next_rx,
+            p.previous_rx,
+            found.number,
+            p.tx_since,
+            p.confirmed,
+            p.early
+          )
+        )
+        False -> connection
+      }
+      Ok(#(connection, found.number, payload, found.reserved_clear))
+    }
+    True -> match p.previous_rx {
+      Some(old) if p.rx_since < 0 || found.number < p.rx_since -> {
+        let payload = crypto.decrypt(old, found)?
+        Ok(#(connection, found.number, payload, found.reserved_clear))
+      }
+      _ -> match p.next_rx {
+        None -> Error(Nil)
+        Some(next) -> {
+          let payload = crypto.decrypt(next, found)?
+          Ok(
+            #(
+              _rotate(connection, found.number),
+              found.number,
+              payload,
+              found.reserved_clear
+            )
+          )
+        }
+      }
+    }
+  }
+}
+
+// The only frames Initial and Handshake packets may carry (RFC 9000 section
+// 12.4, table 3): PADDING, PING, ACK, CRYPTO and a transport CONNECTION_CLOSE.
+_early_frame(frame: Frame) -> Bool {
+  match frame {
+    Padding(_) -> True
+    PingFrame -> True
+    Ack(_, _, _) -> True
+    AckEcn(_, _, _, _, _, _) -> True
+    Crypto(_, _) -> True
+    ConnectionClose(application, _, _, _) -> !application
+    _ -> False
+  }
+}
+
+// What 0-RTT packets may not carry (RFC 9000 section 12.4, table 3): ACK,
+// CRYPTO, NEW_TOKEN, HANDSHAKE_DONE, PATH_RESPONSE and RETIRE_CONNECTION_ID.
+_zero_rtt_frame(frame: Frame) -> Bool {
+  match frame {
+    Ack(_, _, _) -> False
+    AckEcn(_, _, _, _, _, _) -> False
+    Crypto(_, _) -> False
+    HandshakeDone -> False
+    OtherFrame(kind, _) -> kind != 7 && kind != 25 && kind != 27
+    _ -> True
+  }
+}
+
+_eliciting(frame: Frame) -> Bool {
+  match frame {
+    Ack(_, _, _) -> False
+    AckEcn(_, _, _, _, _, _) -> False
+    Padding(_) -> False
+    ConnectionClose(_, _, _, _) -> False
+    _ -> True
+  }
+}
+
+// Record a received packet number as newest-first inclusive ranges, merging
+// neighbours; keep at most 32 ranges.
+_received(space: Space, number: Int, eliciting: Bool) -> Space {
+  let ranges = list.take(_add_range(space.ranges, number), 32)
+  let largest = match number > space.largest {
+    True -> number
+    False -> space.largest
+  }
+  Space(
+    space.rx,
+    space.tx,
+    space.next,
+    largest,
+    ranges,
+    space.ack_due || eliciting,
+    space.crypto_in,
+    space.crypto_held,
+    space.crypto_data,
+    space.crypto_out,
+    space.queue,
+    space.sent
+  )
+}
+
+_add_range(ranges: List(#(Int, Int)), number: Int) -> List(#(Int, Int)) {
+  match ranges {
+    [] -> [#(number, number)]
+    [#(low, high), ..rest] -> match number > high + 1 {
+      True -> [#(number, number), ..ranges]
+      False -> match number == high + 1 {
+        True -> [#(low, number), ..rest]
+        False -> match number >= low {
+          True -> ranges
+          False -> match number == low - 1 {
+            True -> _merge([#(number, high), ..rest])
+            False -> [#(low, high), .._add_range(rest, number)]
+          }
+        }
+      }
+    }
+  }
+}
+
+_merge(ranges: List(#(Int, Int))) -> List(#(Int, Int)) {
+  match ranges {
+    [#(low, high), #(next_low, next_high), ..rest] if next_high + 1 >= low -> _merge(
+      [#(next_low, high), ..rest]
+    )
+    _ -> ranges
+  }
+}
+
+_frames(
+  connection: Connection,
+  id: Int,
+  frames: List(Frame),
+  events: List(Event),
+  now: Int
+) -> #(Connection, List(Event)) {
+  match frames {
+    [] -> #(connection, events)
+    [frame, ..rest] -> {
+      let #(connection, events) = _frame(connection, id, frame, events, now)
+      match connection.closed {
+        True -> #(connection, events)
+        False -> _frames(connection, id, rest, events, now)
+      }
+    }
+  }
+}
+
+_frame(
+  connection: Connection,
+  id: Int,
+  frame: Frame,
+  events: List(Event),
+  now: Int
+) -> #(Connection, List(Event)) {
+  match frame {
+    Crypto(offset, data) -> match offset + bit_array.byte_size(data) - _get(
+      connection,
+      id
+    ).crypto_in > 65536 {
+      True -> _close(connection, 0x0d, "CRYPTO data too far ahead", events)
+      False -> _crypto(connection, id, offset, data, events, now)
+    }
+    Ack(largest, delay, ranges) -> _ack_frame(
+      connection,
+      id,
+      largest,
+      delay,
+      ranges,
+      events,
+      now
+    )
+    AckEcn(largest, delay, ranges, _, _, _) -> _ack_frame(
+      connection,
+      id,
+      largest,
+      delay,
+      ranges,
+      events,
+      now
+    )
+    StreamFrame(stream, offset, fin, data) -> match _receivable(
+      connection,
+      stream
+    ) {
+      Some(#(code, reason)) -> _close(connection, code, reason, events)
+      None -> _stream(connection, stream, offset, fin, data, events)
+    }
+    ResetStream(stream, code, final_size) -> match _receivable(
+      connection,
+      stream
+    ) {
+      Some(#(code, reason)) -> _close(connection, code, reason, events)
+      None -> _reset(connection, stream, code, final_size, events)
+    }
+    StopSending(stream, code) -> match _sendable(connection, stream) {
+      Some(#(code, reason)) -> _close(connection, code, reason, events)
+      None -> #(
+        _stop(connection, stream, code),
+        [Stopped(stream, code), ..events]
+      )
+    }
+    MaxStreamData(stream, maximum) -> match _sendable(connection, stream) {
+      Some(#(code, reason)) -> _close(connection, code, reason, events)
+      None -> #(_raise_stream(connection, stream, maximum), events)
+    }
+    MaxData(maximum) -> {
+      let s = connection.flow.sending
+      #(
+        _with_sending(
+          connection,
+          Sending(
+            s.outgoing,
+            s.order,
+            s.early,
+            int.max(s.peer_data, maximum),
+            s.data_sent,
+            s.peer_bidi,
+            s.peer_uni
+          )
+        ),
+        events
+      )
+    }
+    HandshakeDone -> _close(
+      connection,
+      0x0a,
+      "a client cannot send HANDSHAKE_DONE",
+      events
+    )
+    OtherFrame(7, _) -> _close(
+      connection,
+      0x0a,
+      "a client cannot send NEW_TOKEN",
+      events
+    )
+    // RETIRE_CONNECTION_ID: forget the ID and issue another.
+    OtherFrame(25, payload) -> match quic.decode_varint(payload) {
+      Ok(#(sequence, _)) if sequence >= connection.path.issued -> _close(
+        connection,
+        0x0a,
+        "RETIRE_CONNECTION_ID for a sequence never issued",
+        events
+      )
+      Ok(#(sequence, _)) -> {
+        let p = connection.path
+        let connection = _with_path(
+          connection,
+          Path(
+            p.validated,
+            p.challenge,
+            p.ids.delete(sequence),
+            p.issued,
+            p.peer_ids,
+            p.peer_sequence,
+            p.peer_limit,
+            p.retried,
+            p.newest,
+            p.mtu,
+            p.probe,
+            p.probing
+          )
+        )
+        #(_issue_ids(connection), events)
+      }
+      _ -> #(connection, events)
+    }
+    // PATH_CHALLENGE is answered with the same data (section 8.2.2).
+    OtherFrame(26, data) -> #(
+      _queue(connection, [OtherFrame(27, data)]),
+      events
+    )
+    // PATH_RESPONSE to this end's challenge validates the new address.
+    OtherFrame(27, data) -> match connection.path.challenge == Some(data) {
+      True -> {
+        let p = connection.path
+        #(
+          _with_path(
+            connection,
+            Path(
+              True,
+              None,
+              p.ids,
+              p.issued,
+              p.peer_ids,
+              p.peer_sequence,
+              p.peer_limit,
+              p.retried,
+              p.newest,
+              p.mtu,
+              p.probe,
+              p.probing
+            )
+          ),
+          events
+        )
+      }
+      False -> #(connection, events)
+    }
+    NewConnectionId(sequence, retire, id, _) -> _new_peer_id(
+      connection,
+      sequence,
+      retire,
+      id,
+      events
+    )
+    // STREAMS_BLOCKED may not exceed 2^60 streams.
+    OtherFrame(kind, payload) if kind == 22 || kind == 23 -> match quic.decode_varint(
+      payload
+    ) {
+      Ok(#(limit, _)) if limit > 1152921504606846976 -> _close(
+        connection,
+        0x04,
+        "STREAMS_BLOCKED beyond 2^60",
+        events
+      )
+      _ -> #(connection, events)
+    }
+    ConnectionClose(_, code, _, reason) -> #(
+      _closed(connection),
+      [Closed(code, reason), ..events]
+    )
+    _ -> #(connection, events)
+  }
+}
+
+_ack_frame(
+  connection: Connection,
+  id: Int,
+  largest: Int,
+  delay: Int,
+  ranges: List(#(Int, Int)),
+  events: List(Event),
+  now: Int
+) -> #(Connection, List(Event)) {
+  match largest >= _get(connection, id).next {
+    True -> _close(connection, 0x0a, "ACK for a packet never sent", events)
+    False -> #(
+      _acknowledged(connection, id, largest, delay, ranges, now),
+      events
+    )
+  }
+}
+
+// The peer's connection IDs (RFC 9000 section 5.1): kept for a migration,
+// at most four at once; those below `retire` are retired, and if the one in
+// use is among them the connection changes to the lowest left.
+_new_peer_id(
+  connection: Connection,
+  sequence: Int,
+  retire: Int,
+  id: BitArray,
+  events: List(Event)
+) -> #(Connection, List(Event)) {
+  let p = connection.path
+  match p.peer_ids.get(sequence) {
+    Some(known) if known != id -> _close(
+      connection,
+      0x0a,
+      "NEW_CONNECTION_ID repeats a sequence with another ID",
+      events
+    )
+    Some(_) -> #(connection, events)
+    None if sequence < p.peer_sequence -> #(connection, events)
+    None -> {
+      let ids = p.peer_ids.insert(sequence, id)
+      let retired = list.filter(ids.keys(), fn(each: Int) { each < retire })
+      let ids = list.fold(
+        retired,
+        ids,
+        fn(all: Dict(Int, BitArray), each: Int) {
+          all.delete(each)
+        }
+      )
+      match ids.size() > 4 {
+        True -> _close(
+          connection,
+          0x09,
+          "more connection IDs than active_connection_id_limit",
+          events
+        )
+        False -> {
+          let connection = _queue(
+            connection,
+            list.map(retired, fn(each: Int) {
+              OtherFrame(25, quic.encode_varint(each))
+            })
+          )
+          let #(peer, peer_sequence) = match p.peer_sequence < retire {
+            False -> #(connection.peer, p.peer_sequence)
+            True -> {
+              let assert Some(lowest) = list.reduce(ids.keys(), int.min)
+              let assert Some(found) = ids.get(lowest)
+              #(found, lowest)
+            }
+          }
+          let c = _with_path(
+            connection,
+            Path(
+              p.validated,
+              p.challenge,
+              p.ids,
+              p.issued,
+              ids,
+              peer_sequence,
+              p.peer_limit,
+              p.retried,
+              p.newest,
+              p.mtu,
+              p.probe,
+              p.probing
+            )
+          )
+          #(
+            Connection(
+              c.original,
+              c.local,
+              peer,
+              c.initial,
+              c.handshake,
+              c.application,
+              c.identity,
+              c.flight,
+              c.connected,
+              c.closed,
+              c.streams,
+              c.flow,
+              c.received,
+              c.sent_bytes,
+              c.keys,
+              c.recovery,
+              c.path
+            ),
+            events
+          )
+        }
+      }
+    }
+  }
+}
+
+// Streams by their two low bits (section 2.1): 0 client bidirectional, 1
+// server bidirectional, 2 client unidirectional, 3 server unidirectional.
+// This server opens only stream 3, for HTTP/3 control; it allows 100 client
+// streams of each kind at once, more as they end.
+_receivable(connection: Connection, stream: Int) -> Option(#(Int, String)) {
+  let r = connection.flow.receiving
+  match stream % 4 {
+    3 -> Some(#(0x05, "a send-only stream cannot receive"))
+    1 -> Some(#(0x05, "a stream this server has not opened"))
+    0 if stream >= r.bidi_max * 4 -> Some(
+      #(0x04, "a stream beyond the stream limit")
+    )
+    2 if stream >= r.uni_max * 4 -> Some(
+      #(0x04, "a stream beyond the stream limit")
+    )
+    _ -> None
+  }
+}
+
+_sendable(connection: Connection, stream: Int) -> Option(#(Int, String)) {
+  match stream % 4 {
+    2 -> Some(#(0x05, "a receive-only stream cannot send"))
+    1 -> Some(#(0x05, "a stream this server has not opened"))
+    3 -> match connection.connected {
+      True -> None
+      False -> Some(#(0x05, "a stream this server has not opened"))
+    }
+    _ -> match stream < connection.flow.receiving.opened_bidi * 4 {
+      True -> None
+      False -> Some(#(0x05, "a stream that does not exist"))
+    }
+  }
+}
+
+// --- the handshake -------------------------------------------------------------------------
+
+_crypto(
+  connection: Connection,
+  id: Int,
+  offset: Int,
+  data: BitArray,
+  events: List(Event),
+  now: Int
+) -> #(Connection, List(Event)) {
+  let space = _get(connection, id)
+  let space = _reassemble(space, offset, data)
+  let connection = _set(connection, id, space)
+  match id {
+    0 -> match connection.flight {
+      Some(_) -> #(connection, events)
+      None -> match tls.next_message(space.crypto_data) {
+        None -> #(connection, events)
+        Some(#(1, hello, _)) -> _respond(connection, hello, events, now)
+        Some(_) -> _close(connection, 0x10a, "expected a ClientHello", events)
+      }
+    }
+    1 -> match #(connection.flight, tls.next_message(space.crypto_data)) {
+      #(Some(flight), Some(#(20, finished, rest))) -> match #(
+        tls.client_finished(flight, finished),
+        rest
+      ) {
+        #(True, <<>>) -> _confirm(connection, events, now)
+        #(True, _) -> _close(
+          connection,
+          0x10a,
+          "a TLS message after the client's Finished",
+          events
+        )
+        #(False, _) -> _close(
+          connection,
+          0x133,
+          "the client's Finished does not verify",
+          events
+        )
+      }
+      // QUIC has no EndOfEarlyData or KeyUpdate (RFC 9001 sections 6 and
+      // 8.3): only Finished may come.
+      #(_, Some(#(_, _, _))) -> _close(
+        connection,
+        0x10a,
+        "unexpected TLS message in Handshake",
+        events
+      )
+      _ -> #(connection, events)
+    }
+    // No TLS message may follow the handshake from a client.
+    _ -> match tls.next_message(space.crypto_data) {
+      Some(_) -> _close(
+        connection,
+        0x10a,
+        "unexpected TLS message after the handshake",
+        events
+      )
+      None -> #(connection, events)
+    }
+  }
+}
+
+_respond(
+  connection: Connection,
+  hello: BitArray,
+  events: List(Event),
+  now: Int
+) -> #(Connection, List(Event)) {
+  let checked = match tls.parse_client_hello(hello) {
+    Ok(found) -> match found.transport_parameters {
+      Some(parameters) -> _check_parameters(
+        parameters,
+        connection.peer,
+        [],
+        False
+      )
+      None -> Ok(Nil)
+    }
+    Error(_) -> Ok(Nil)
+  }
+  match checked {
+    Error(reason) -> _close(connection, 0x08, reason, events)
+    Ok(_) -> {
+      let parameters = match tls.parse_client_hello(hello) {
+        Ok(found) -> match found.transport_parameters {
+          Some(bytes) -> bytes
+          None -> <<>>
+        }
+        Error(_) -> <<>>
+      }
+      let s = connection.flow.sending
+      let sending = Sending(
+        s.outgoing,
+        s.order,
+        s.early,
+        _parameter_value(parameters, 0x04),
+        s.data_sent,
+        _parameter_value(parameters, 0x05),
+        _parameter_value(parameters, 0x07)
+      )
+      let r = connection.recovery
+      let recovery = Recovery(
+        r.latest,
+        r.smoothed,
+        r.variance,
+        r.minimum,
+        r.sampled,
+        r.pto_count,
+        _parameter_or(parameters, 0x0b, 25),
+        _parameter_or(parameters, 0x0a, 3),
+        r.probes,
+        r.tokens,
+        r.refilled
+      )
+      let p = connection.path
+      let path = Path(
+        p.validated,
+        p.challenge,
+        p.ids,
+        p.issued,
+        p.peer_ids,
+        p.peer_sequence,
+        _parameter_or(parameters, 0x0e, 2),
+        p.retried,
+        p.newest,
+        p.mtu,
+        p.probe,
+        p.probing
+      )
+      _respond_checked(
+        _with_path(
+          _with_recovery(_with_sending(connection, sending), recovery),
+          path
+        ),
+        hello,
+        events,
+        now
+      )
+    }
+  }
+}
+
+// The client's transport parameters (RFC 9000 sections 7.3, 7.4 and 18.2):
+// no server-only parameter, no repeats, well-formed values within range, and
+// an initial_source_connection_id that matches the client's Source ID.
+_check_parameters(
+  bytes: BitArray,
+  peer: BitArray,
+  seen: List(Int),
+  source: Bool
+) -> Result(Nil, String) {
+  match bytes {
+    <<>> -> match source {
+      True -> Ok(Nil)
+      False -> Error("initial_source_connection_id is missing")
+    }
+    _ -> {
+      let #(id, rest) = match quic.decode_varint(bytes) {
+        Ok(found) -> Ok(found)
+        Error(_) -> Error("malformed transport parameters")
+      }?
+      let #(length, rest) = match quic.decode_varint(rest) {
+        Ok(found) -> Ok(found)
+        Error(_) -> Error("malformed transport parameters")
+      }?
+      let #(value, rest) = match rest {
+        <<value:bytes-size(length), more:bytes>> -> Ok(#(value, more))
+        _ -> Error("truncated transport parameter")
+      }?
+      let _ = match list.contains(seen, id) {
+        True -> Error("a repeated transport parameter")
+        False -> Ok(Nil)
+      }?
+      let _ = _check_parameter(id, value, peer)?
+      _check_parameters(rest, peer, [id, ..seen], source || id == 0x0f)
+    }
+  }
+}
+
+// One integer transport parameter, 0 when absent (already checked).
+_parameter_value(bytes: BitArray, wanted: Int) -> Int {
+  _parameter_or(bytes, wanted, 0)
+}
+
+// One integer transport parameter, or its default when absent.
+_parameter_or(bytes: BitArray, wanted: Int, absent: Int) -> Int {
+  match quic.decode_varint(bytes) {
+    Error(_) -> absent
+    Ok(#(id, rest)) -> match quic.decode_varint(rest) {
+      Error(_) -> absent
+      Ok(#(length, rest)) -> match rest {
+        <<value:bytes-size(length), more:bytes>> -> match id == wanted {
+          True -> match quic.decode_varint(value) {
+            Ok(#(number, _)) -> number
+            Error(_) -> absent
+          }
+          False -> _parameter_or(more, wanted, absent)
+        }
+        _ -> absent
+      }
+    }
+  }
+}
+
+_check_parameter(id: Int, value: BitArray, peer: BitArray) -> Result(
+  Nil,
+  String
+) {
+  match id {
+    0x00 -> Error("original_destination_connection_id is the server's to send")
+    0x02 -> Error("stateless_reset_token is the server's to send")
+    0x0d -> Error("preferred_address is the server's to send")
+    0x10 -> Error("retry_source_connection_id is the server's to send")
+    0x0f -> match value == peer {
+      True -> Ok(Nil)
+      False -> Error("initial_source_connection_id does not match")
+    }
+    0x0c -> match value {
+      <<>> -> Ok(Nil)
+      _ -> Error("disable_active_migration carries no value")
+    }
+    _ -> match list.contains(
+      [0x01, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0e],
+      id
+    ) {
+      False -> Ok(Nil)
+      True -> match quic.decode_varint(value) {
+        Ok(#(number, <<>>)) -> match id {
+          0x03 if number < 1200 -> Error("max_udp_payload_size below 1200")
+          0x0a if number > 20 -> Error("ack_delay_exponent above 20")
+          0x0b if number >= 16384 -> Error("max_ack_delay of 2^14 or more")
+          0x08 if number > 1152921504606846976 -> Error(
+            "initial_max_streams_bidi above 2^60"
+          )
+          0x09 if number > 1152921504606846976 -> Error(
+            "initial_max_streams_uni above 2^60"
+          )
+          0x0e if number < 2 -> Error("active_connection_id_limit below 2")
+          _ -> Ok(Nil)
+        }
+        _ -> Error("a malformed transport parameter value")
+      }
+    }
+  }
+}
+
+_respond_checked(
+  connection: Connection,
+  hello: BitArray,
+  events: List(Event),
+  now: Int
+) -> #(Connection, List(Event)) {
+  match tls.respond(
+    hello,
+    connection.identity,
+    ["h3"],
+    transport_parameters(connection),
+    now
+  ) {
+    Error(problem) -> _close(
+      connection,
+      0x100 + problem.alert,
+      problem.message,
+      events
+    )
+    Ok(flight) -> {
+      let cipher = crypto.Cipher.Aes128Gcm
+      let initial = _queue_crypto(connection.initial, flight.initial)
+      let handshake = _queue_crypto(
+        _space(
+          Some(crypto.keys(cipher, flight.client_handshake)),
+          Some(crypto.keys(cipher, flight.server_handshake))
+        ),
+        flight.handshake
+      )
+      let rx = crypto.keys(cipher, flight.client_application)
+      // Frames queued before the handshake had 1-RTT keys (a NEW_TOKEN, say)
+      // carry over.
+      let application = _with_queue(
+        _space(Some(rx), Some(crypto.keys(cipher, flight.server_application))),
+        connection.application.queue
+      )
+      let phases = Phases(
+        0,
+        flight.client_application,
+        flight.server_application,
+        Some(
+          crypto.updated(rx, crypto.next_secret(flight.client_application))
+        ),
+        None,
+        -1,
+        0,
+        False,
+        match flight.early {
+          Some(secret) -> Some(crypto.keys(cipher, secret))
+          None -> None
+        }
+      )
+      let connection = Connection(
+        connection.original,
+        connection.local,
+        connection.peer,
+        initial,
+        handshake,
+        application,
+        connection.identity,
+        Some(flight),
+        connection.connected,
+        connection.closed,
+        connection.streams,
+        connection.flow,
+        connection.received,
+        connection.sent_bytes,
+        phases,
+        connection.recovery,
+        connection.path
+      )
+      #(connection, events)
+    }
+  }
+}
+
+// The client's Finished arrived: the handshake is confirmed, so the server
+// says HANDSHAKE_DONE and stops sending in the earlier spaces (section 4.1.2,
+// RFC 9001 section 4.9).
+_confirm(connection: Connection, events: List(Event), now: Int) -> #(
+  Connection,
+  List(Event)
+) {
+  let application = _enqueue(connection.application, [HandshakeDone()])
+  // A session ticket for resumption and 0-RTT, in 1-RTT CRYPTO frames.
+  let application = match connection.flight {
+    Some(flight) -> _queue_crypto(
+      application,
+      tls.new_session_ticket(flight, connection.identity, now)
+    )
+    None -> application
+  }
+  let p = connection.keys
+  let connection = _with_phases(
+    connection,
+    Phases(
+      p.phase,
+      p.rx_secret,
+      p.tx_secret,
+      p.next_rx,
+      p.previous_rx,
+      p.rx_since,
+      p.tx_since,
+      p.confirmed,
+      None
+    )
+  )
+  let initial = _space(None, None)
+  let handshake = _discard(connection.handshake)
+  #(
+    _issue_ids(
+      Connection(
+        connection.original,
+        connection.local,
+        connection.peer,
+        initial,
+        handshake,
+        application,
+        connection.identity,
+        connection.flight,
+        True,
+        connection.closed,
+        connection.streams,
+        connection.flow,
+        connection.received,
+        connection.sent_bytes,
+        connection.keys,
+        connection.recovery,
+        connection.path
+      ),
+    ),
+    [Connected(), ..events]
+  )
+}
+
+// After confirmation a space still acknowledges what it received, once, but
+// sends nothing else and retransmits nothing.
+_discard(space: Space) -> Space {
+  Space(
+    None,
+    space.tx,
+    space.next,
+    space.largest,
+    space.ranges,
+    space.ack_due,
+    space.crypto_in,
+    dict.empty(),
+    <<>>,
+    space.crypto_out,
+    [],
+    _no_sent(space.next)
+  )
+}
+
+_reassemble(space: Space, offset: Int, data: BitArray) -> Space {
+  let size = bit_array.byte_size(data)
+  match offset + size <= space.crypto_in {
+    True -> space
+    False -> match offset <= space.crypto_in {
+      True -> {
+        let skip = space.crypto_in - offset
+        let assert <<_:bytes-size(skip), fresh:bytes>> = data
+        let space = Space(
+          space.rx,
+          space.tx,
+          space.next,
+          space.largest,
+          space.ranges,
+          space.ack_due,
+          space.crypto_in + size - skip,
+          space.crypto_held,
+          <<space.crypto_data:bits, fresh:bits>>,
+          space.crypto_out,
+          space.queue,
+          space.sent
+        )
+        _drain_held(space)
+      }
+      False -> Space(
+        space.rx,
+        space.tx,
+        space.next,
+        space.largest,
+        space.ranges,
+        space.ack_due,
+        space.crypto_in,
+        space.crypto_held.insert(offset, data),
+        space.crypto_data,
+        space.crypto_out,
+        space.queue,
+        space.sent
+      )
+    }
+  }
+}
+
+_drain_held(space: Space) -> Space {
+  match list.find(space.crypto_held.to_list(), fn(entry: #(Int, BitArray)) {
+    entry.0 <= space.crypto_in
+  }) {
+    None -> space
+    Some(#(offset, data)) -> {
+      let held = space.crypto_held.delete(offset)
+      let space = Space(
+        space.rx,
+        space.tx,
+        space.next,
+        space.largest,
+        space.ranges,
+        space.ack_due,
+        space.crypto_in,
+        held,
+        space.crypto_data,
+        space.crypto_out,
+        space.queue,
+        space.sent
+      )
+      _drain_held(_reassemble(space, offset, data))
+    }
+  }
+}
+
+_queue_crypto(space: Space, data: BitArray) -> Space {
+  let frames = _crypto_frames(data, space.crypto_out, [])
+  let space = Space(
+    space.rx,
+    space.tx,
+    space.next,
+    space.largest,
+    space.ranges,
+    space.ack_due,
+    space.crypto_in,
+    space.crypto_held,
+    space.crypto_data,
+    space.crypto_out + bit_array.byte_size(data),
+    space.queue,
+    space.sent
+  )
+  _enqueue(space, frames)
+}
+
+_crypto_frames(data: BitArray, offset: Int, acc: List(Frame)) -> List(Frame) {
+  match data {
+    <<>> -> list.reverse(acc)
+    <<chunk:bytes-size(1000), rest:bytes>> -> _crypto_frames(
+      rest,
+      offset + 1000,
+      [Crypto(offset, chunk), ..acc]
+    )
+    _ -> list.reverse([Crypto(offset, data), ..acc])
+  }
+}
+
+/// The transport parameters this server sends (RFC 9000 section 18.2).
+transport_parameters(connection: Connection) -> BitArray {
+  bit_array.concat([
+    _parameter(0x00, match connection.path.retried {
+      Some(original) -> original
+      None -> connection.original
+    }),
+    _parameter(0x01, quic.encode_varint(30000)),
+    _parameter(0x04, quic.encode_varint(16777216)),
+    _parameter(0x05, quic.encode_varint(1048576)),
+    _parameter(0x06, quic.encode_varint(1048576)),
+    _parameter(0x07, quic.encode_varint(1048576)),
+    _parameter(0x08, quic.encode_varint(100)),
+    _parameter(0x09, quic.encode_varint(100)),
+    _parameter(0x0e, quic.encode_varint(4)),
+    _parameter(0x0f, connection.local),
+    match connection.path.retried {
+      Some(_) -> _parameter(0x10, connection.original)
+      None -> <<>>
+    }
+  ])
+}
+
+_parameter(id: Int, value: BitArray) -> BitArray {
+  <<quic.encode_varint(id):bits, quic.encode_varint(bit_array.byte_size(value)):bits, value:bits>>
+}
+
+// --- streams ----------------------------------------------------------------------------------
+
+_stream(
+  connection: Connection,
+  stream: Int,
+  offset: Int,
+  fin: Bool,
+  data: BitArray,
+  events: List(Event)
+) -> #(Connection, List(Event)) {
+  let r = connection.flow.receiving
+  match _finished(r, stream) {
+    // A retransmission for a stream already ended.
+    True -> #(connection, events)
+    False -> {
+      let incoming = match connection.streams.get(stream) {
+        Some(found) -> found
+        None -> Incoming(0, dict.empty(), _stream_window(), 0, -1)
+      }
+      let end = offset + bit_array.byte_size(data)
+      let grown = int.max(0, end - incoming.highest)
+      match end > incoming.limit || r.data_received + grown > r.data_max {
+        True -> _close(
+          connection,
+          0x03,
+          "STREAM data beyond the flow-control limit",
+          events
+        )
+        False -> {
+          let opened = match stream % 4 {
+            0 -> int.max(r.opened_bidi, _quotient(stream, 4) + 1)
+            _ -> r.opened_bidi
+          }
+          let r = Receiving(
+            r.data_max,
+            r.data_received + grown,
+            r.bidi_max,
+            r.uni_max,
+            r.finished,
+            r.bidi_floor,
+            r.uni_floor,
+            opened
+          )
+          let incoming = Incoming(
+            incoming.next,
+            incoming.held.insert(offset, #(data, fin)),
+            incoming.limit,
+            int.max(incoming.highest, end),
+            incoming.consumed
+          )
+          let #(incoming, events, done) = _deliver(
+            stream,
+            incoming,
+            events,
+            False
+          )
+          let #(connection, r) = match done {
+            True -> _end_stream(
+              _with_streams(connection, connection.streams.delete(stream)),
+              r,
+              stream
+            )
+            False -> match incoming.consumed < 0 && incoming.limit - incoming.next < _quotient(
+              _stream_window(),
+              2
+            ) {
+              True -> {
+                let limit = incoming.next + _stream_window()
+                #(
+                  _with_streams(
+                    _queue(connection, [MaxStreamData(stream, limit)]),
+                    connection.streams.insert(
+                      stream,
+                      Incoming(
+                        incoming.next,
+                        incoming.held,
+                        limit,
+                        incoming.highest,
+                        incoming.consumed
+                      )
+                    )
+                  ),
+                  r
+                )
+              }
+              False -> #(
+                _with_streams(
+                  connection,
+                  connection.streams.insert(stream, incoming)
+                ),
+                r
+              )
+            }
+          }
+          #(_raise_data(connection, r), events)
+        }
+      }
+    }
+  }
+}
+
+// The peer reset a stream: its receiving side ends.
+_reset(
+  connection: Connection,
+  stream: Int,
+  code: Int,
+  final_size: Int,
+  events: List(Event)
+) -> #(Connection, List(Event)) {
+  let r = connection.flow.receiving
+  match _finished(r, stream) {
+    True -> #(connection, events)
+    False -> {
+      let highest = match connection.streams.get(stream) {
+        Some(incoming) -> incoming.highest
+        None -> 0
+      }
+      let opened = match stream % 4 {
+        0 -> int.max(r.opened_bidi, _quotient(stream, 4) + 1)
+        _ -> r.opened_bidi
+      }
+      let r = Receiving(
+        r.data_max,
+        r.data_received + int.max(0, final_size - highest),
+        r.bidi_max,
+        r.uni_max,
+        r.finished,
+        r.bidi_floor,
+        r.uni_floor,
+        opened
+      )
+      let #(connection, r) = _end_stream(
+        _with_streams(connection, connection.streams.delete(stream)),
+        r,
+        stream
+      )
+      #(_raise_data(connection, r), [Reset(stream, code), ..events])
+    }
+  }
+}
+
+// Raise this end's connection limit when half of it is used.
+_raise_data(connection: Connection, r: Receiving) -> Connection {
+  match r.data_max - r.data_received < _quotient(_data_window(), 2) {
+    False -> _with_receiving(connection, r)
+    True -> {
+      let maximum = r.data_received + _data_window()
+      _with_receiving(
+        _queue(connection, [MaxData(maximum)]),
+        Receiving(
+          maximum,
+          r.data_received,
+          r.bidi_max,
+          r.uni_max,
+          r.finished,
+          r.bidi_floor,
+          r.uni_floor,
+          r.opened_bidi
+        )
+      )
+    }
+  }
+}
+
+// A client stream's receiving side ended: remember it, and allow one more.
+_end_stream(connection: Connection, r: Receiving, stream: Int) -> #(
+  Connection,
+  Receiving
+) {
+  let finished = r.finished.insert(stream, Nil)
+  match stream % 4 {
+    0 -> {
+      let #(floor, finished) = _advance(finished, r.bidi_floor, 0)
+      let maximum = r.bidi_max + 1
+      #(
+        _queue(connection, [MaxStreams(True, maximum)]),
+        Receiving(
+          r.data_max,
+          r.data_received,
+          maximum,
+          r.uni_max,
+          finished,
+          floor,
+          r.uni_floor,
+          r.opened_bidi
+        )
+      )
+    }
+    _ -> {
+      let #(floor, finished) = _advance(finished, r.uni_floor, 2)
+      let maximum = r.uni_max + 1
+      #(
+        _queue(connection, [MaxStreams(False, maximum)]),
+        Receiving(
+          r.data_max,
+          r.data_received,
+          r.bidi_max,
+          maximum,
+          finished,
+          r.bidi_floor,
+          floor,
+          r.opened_bidi
+        )
+      )
+    }
+  }
+}
+
+// Ended streams below the floor are not kept one by one.
+_advance(finished: Dict(Int, Nil), floor: Int, kind: Int) -> #(
+  Int,
+  Dict(Int, Nil)
+) {
+  let stream = floor * 4 + kind
+  match finished.has_key(stream) {
+    True -> _advance(finished.delete(stream), floor + 1, kind)
+    False -> #(floor, finished)
+  }
+}
+
+_finished(r: Receiving, stream: Int) -> Bool {
+  let floor = match stream % 4 {
+    0 -> r.bidi_floor
+    _ -> r.uni_floor
+  }
+  _quotient(stream, 4) < floor || r.finished.has_key(stream)
+}
+
+// Deliver every held piece that starts at or before the next expected byte;
+// also says whether the stream's end was delivered.
+_deliver(stream: Int, incoming: Incoming, events: List(Event), done: Bool) -> #(
+  Incoming,
+  List(Event),
+  Bool
+) {
+  match list.find(
+    incoming.held.to_list(),
+    fn(entry: #(Int, #(BitArray, Bool))) { entry.0 <= incoming.next }
+  ) {
+    None -> #(incoming, events, done)
+    Some(#(offset, #(data, fin))) -> {
+      let held = incoming.held.delete(offset)
+      let size = bit_array.byte_size(data)
+      let skip = incoming.next - offset
+      match skip >= size && !fin {
+        True -> _deliver(
+          stream,
+          Incoming(
+            incoming.next,
+            held,
+            incoming.limit,
+            incoming.highest,
+            incoming.consumed
+          ),
+          events,
+          done
+        )
+        False -> {
+          let fresh = match skip > 0 && skip <= size {
+            True -> {
+              let assert <<_:bytes-size(skip), rest:bytes>> = data
+              rest
+            }
+            False -> match skip > size {
+              True -> <<>>
+              False -> data
+            }
+          }
+          let next = int.max(incoming.next, offset + size)
+          _deliver(
+            stream,
+            Incoming(
+              next,
+              held,
+              incoming.limit,
+              incoming.highest,
+              incoming.consumed
+            ),
+            [Data(stream, fresh, fin), ..events],
+            done || fin
+          )
+        }
+      }
+    }
+  }
+}
+
+/// Give bytes to a stream; `fin` ends it. They are sent, in 1-RTT packets,
+/// as flow control and the congestion window allow.
+send(connection: Connection, stream: Int, data: BitArray, fin: Bool) -> Connection {
+  let s = connection.flow.sending
+  match s.outgoing.get(stream) {
+    // Stopped by the peer: drop the bytes; forget the stream at its end.
+    Some(found) if found.limit < 0 -> match fin {
+      True -> _with_sending(
+        connection,
+        Sending(
+          s.outgoing.delete(stream),
+          s.order,
+          s.early,
+          s.peer_data,
+          s.data_sent,
+          s.peer_bidi,
+          s.peer_uni
+        )
+      )
+      False -> connection
+    }
+    Some(found) -> {
+      let order = match found.pending == <<>> && !found.fin {
+        True -> list.concat(s.order, [stream])
+        False -> s.order
+      }
+      let outgoing = Outgoing(
+        <<found.pending:bits, data:bits>>,
+        found.offset,
+        fin,
+        found.limit
+      )
+      _with_sending(
+        connection,
+        Sending(
+          s.outgoing.insert(stream, outgoing),
+          order,
+          s.early,
+          s.peer_data,
+          s.data_sent,
+          s.peer_bidi,
+          s.peer_uni
+        )
+      )
+    }
+    None -> {
+      let initial = match stream % 4 {
+        3 -> s.peer_uni
+        _ -> s.peer_bidi
+      }
+      let limit = int.max(initial, s.early.get_or(stream, 0))
+      let outgoing = Outgoing(data, 0, fin, limit)
+      _with_sending(
+        connection,
+        Sending(
+          s.outgoing.insert(stream, outgoing),
+          list.concat(s.order, [stream]),
+          s.early.delete(stream),
+          s.peer_data,
+          s.data_sent,
+          s.peer_bidi,
+          s.peer_uni
+        )
+      )
+    }
+  }
+}
+
+/// Bytes given to `send` on a stream and not yet put in packets.
+pending(connection: Connection, stream: Int) -> Int {
+  match connection.flow.sending.outgoing.get(stream) {
+    Some(found) -> bit_array.byte_size(found.pending)
+    None -> 0
+  }
+}
+
+// The peer raised a stream's limit.
+_raise_stream(connection: Connection, stream: Int, maximum: Int) -> Connection {
+  let s = connection.flow.sending
+  match s.outgoing.get(stream) {
+    Some(found) if found.limit >= 0 -> {
+      let outgoing = Outgoing(
+        found.pending,
+        found.offset,
+        found.fin,
+        int.max(found.limit, maximum)
+      )
+      let order = match found.pending != <<>> && !list.contains(s.order, stream) {
+        True -> list.concat(s.order, [stream])
+        False -> s.order
+      }
+      _with_sending(
+        connection,
+        Sending(
+          s.outgoing.insert(stream, outgoing),
+          order,
+          s.early,
+          s.peer_data,
+          s.data_sent,
+          s.peer_bidi,
+          s.peer_uni
+        )
+      )
+    }
+    Some(_) -> connection
+    // Not written to yet: kept only while the request is still arriving.
+    None -> match connection.streams.has_key(stream) || stream % 4 == 3 {
+      True -> _with_sending(
+        connection,
+        Sending(
+          s.outgoing,
+          s.order,
+          s.early.insert(stream, int.max(s.early.get_or(stream, 0), maximum)),
+          s.peer_data,
+          s.data_sent,
+          s.peer_bidi,
+          s.peer_uni
+        )
+      )
+      False -> connection
+    }
+  }
+}
+
+// STOP_SENDING: answer with RESET_STREAM at what was sent so far, and drop
+// whatever comes next. A stream already ended stays ended.
+_stop(connection: Connection, stream: Int, code: Int) -> Connection {
+  let s = connection.flow.sending
+  let #(sent, known) = match s.outgoing.get(stream) {
+    Some(found) if found.limit < 0 -> #(-1, True)
+    Some(found) -> #(found.offset, True)
+    None -> #(0, False)
+  }
+  match #(sent, known, _finished_sending(connection, stream)) {
+    #(-1, _, _) -> connection
+    #(_, False, True) -> connection
+    _ -> {
+      let sending = Sending(
+        s.outgoing.insert(stream, Outgoing(<<>>, sent, False, -1)),
+        list.filter(s.order, fn(other: Int) { other != stream }),
+        s.early.delete(stream),
+        s.peer_data,
+        s.data_sent,
+        s.peer_bidi,
+        s.peer_uni
+      )
+      _queue(
+        _with_sending(connection, sending),
+        [ResetStream(stream, code, sent)]
+      )
+    }
+  }
+}
+
+// A client stream with no sending state whose request has ended was either
+// answered completely or never will be; one still arriving was not answered.
+_finished_sending(connection: Connection, stream: Int) -> Bool {
+  !connection.streams.has_key(stream) && stream % 4 == 0
+}
+
+// Move waiting stream bytes into frames, round-robin in pieces of up to
+// 1,000 bytes, while flow control and the congestion window allow.
+_pull(connection: Connection) -> Connection {
+  let s = connection.flow.sending
+  match s.order {
+    [] -> connection
+    _ -> {
+      let w = connection.flow.congestion
+      let budget = w.window - w.in_flight - _queued(
+        connection.application.queue,
+        0
+      )
+      match budget > 0 {
+        False -> connection
+        True -> {
+          let #(frames, sending) = _pull_pass(
+            s,
+            s.order,
+            budget,
+            [],
+            [],
+            False,
+            _piece(connection.path.mtu)
+          )
+          let application = _enqueue(
+            connection.application,
+            list.reverse(frames)
+          )
+          _with_sending(_set(connection, 2, application), sending)
+        }
+      }
+    }
+  }
+}
+
+_pull_pass(
+  s: Sending,
+  order: List(Int),
+  budget: Int,
+  kept: List(Int),
+  frames: List(Frame),
+  moved: Bool,
+  piece_size: Int
+) -> #(List(Frame), Sending) {
+  match order {
+    [] -> {
+      let s = Sending(
+        s.outgoing,
+        list.reverse(kept),
+        s.early,
+        s.peer_data,
+        s.data_sent,
+        s.peer_bidi,
+        s.peer_uni
+      )
+      match moved && budget > 0 && kept != [] {
+        True -> _pull_pass(s, s.order, budget, [], frames, False, piece_size)
+        False -> #(frames, s)
+      }
+    }
+    [stream, ..rest] -> match budget <= 0 {
+      True -> #(
+        frames,
+        Sending(
+          s.outgoing,
+          list.concat(list.reverse(kept), order),
+          s.early,
+          s.peer_data,
+          s.data_sent,
+          s.peer_bidi,
+          s.peer_uni
+        )
+      )
+      False -> match s.outgoing.get(stream) {
+        None -> _pull_pass(s, rest, budget, kept, frames, moved, piece_size)
+        Some(found) -> {
+          let size = bit_array.byte_size(found.pending)
+          let allowed = int.min(
+            int.min(size, piece_size),
+            int.min(found.limit - found.offset, s.peer_data - s.data_sent)
+          )
+          match found.limit < 0 || (size == 0 && !found.fin) {
+            // Stopped, or nothing waiting: out of the round.
+            True -> _pull_pass(s, rest, budget, kept, frames, moved, piece_size)
+            False -> match allowed > 0 || size == 0 {
+              // Blocked by flow control: stays in the round.
+              False -> _pull_pass(
+                s,
+                rest,
+                budget,
+                [stream, ..kept],
+                frames,
+                moved,
+                piece_size
+              )
+              True -> {
+                let assert <<chunk:bytes-size(allowed), remaining:bytes>> = found.pending
+                let last = remaining == <<>> && found.fin
+                let frame = StreamFrame(stream, found.offset, last, chunk)
+                let outgoing = match last {
+                  True -> s.outgoing.delete(stream)
+                  False -> s.outgoing.insert(
+                    stream,
+                    Outgoing(
+                      remaining,
+                      found.offset + allowed,
+                      found.fin,
+                      found.limit
+                    )
+                  )
+                }
+                let kept = match remaining == <<>> {
+                  True -> kept
+                  False -> [stream, ..kept]
+                }
+                let s = Sending(
+                  outgoing,
+                  s.order,
+                  s.early,
+                  s.peer_data,
+                  s.data_sent + allowed,
+                  s.peer_bidi,
+                  s.peer_uni
+                )
+                _pull_pass(
+                  s,
+                  rest,
+                  budget - allowed - 12,
+                  kept,
+                  [frame, ..frames],
+                  True,
+                  piece_size
+                )
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+// Roughly the bytes queued frames will take.
+_queued(queue: List(Frame), total: Int) -> Int {
+  match queue {
+    [] -> total
+    [frame, ..rest] -> _queued(rest, total + _frame_size(frame))
+  }
+}
+
+_frame_size(frame: Frame) -> Int {
+  match frame {
+    StreamFrame(_, _, _, data) -> bit_array.byte_size(data) + 12
+    Crypto(_, data) -> bit_array.byte_size(data) + 8
+    _ -> 16
+  }
+}
+
+// --- sending --------------------------------------------------------------------------------
+
+/// Every datagram ready to send now: acknowledgements and queued frames,
+/// space by space. Initial and Handshake packets share datagrams where they
+/// fit (RFC 9000 section 12.2); 1-RTT packets go as the congestion window and
+/// the pacer allow (RFC 9002 section 7.7).
+flush(connection: Connection, now: Int) -> #(List(BitArray), Connection) {
+  let connection = match connection.closed {
+    True -> connection
+    False -> _auto_update(_pull(connection))
+  }
+  let unlimited = 4611686018427387904
+  let #(handshake_out, handshake, _) = _flush_space(
+    connection,
+    1,
+    connection.handshake,
+    now,
+    [],
+    unlimited,
+    0,
+    0
+  )
+  let w = connection.flow.congestion
+  let r = connection.recovery
+  let rate = _rate(connection)
+  let tokens = int.min(
+    int.max(_burst(), rate * 2),
+    r.tokens + int.max(0, now - r.refilled) * rate
+  )
+  let budget = match connection.closed {
+    True -> unlimited
+    False -> int.max(
+      int.min(w.window - w.in_flight, tokens),
+      r.probes * 1200
+    )
+  }
+  // An address being validated after a migration gets its PATH_CHALLENGE
+  // in a packet of its own, then at most three times what arrived from it,
+  // counting whole packets (RFC 9000 section 9.4).
+  let #(challenge_out, application, used) = match #(
+    connection.flight,
+    connection.path.challenge
+  ) {
+    #(Some(_), Some(data)) if list.contains(
+      connection.application.queue,
+      OtherFrame(26, data)
+    ) -> {
+      let space = connection.application
+      let rest = list.filter(space.queue, fn(frame: Frame) {
+        frame != OtherFrame(26, data)
+      })
+      let #(out, space, used) = _flush_space(
+        connection,
+        2,
+        _with_queue(space, [OtherFrame(26, data)]),
+        now,
+        [],
+        1,
+        0,
+        0
+      )
+      #(out, _with_queue(space, list.concat(space.queue, rest)), used)
+    }
+    _ -> #([], connection.application, 0)
+  }
+  let budget = match connection.path.validated || connection.closed {
+    True -> budget
+    False -> int.min(
+      budget,
+      connection.received * 3 - connection.sent_bytes - 1200 - list.fold(
+        challenge_out,
+        0,
+        fn(total: Int, packet: BitArray) { total + bit_array.byte_size(packet) }
+      )
+    )
+  }
+  let #(application_out, application, used) = match connection.flight {
+    Some(_) -> {
+      let #(out, space, more) = _flush_space(
+        connection,
+        2,
+        application,
+        now,
+        [],
+        budget,
+        0,
+        0
+      )
+      #(list.concat(challenge_out, out), space, used + more)
+    }
+    None -> #([], application, used)
+  }
+  let #(probe_out, application, used, connection) = _probe_mtu(
+    connection,
+    application,
+    now,
+    used
+  )
+  let application_out = list.concat(application_out, probe_out)
+  // An ack-eliciting Initial fills its datagram to 1,200 bytes (section
+  // 14.1); Handshake packets that fit take the place of the padding.
+  let #(initial_out, _, _) = _flush_space(
+    connection,
+    0,
+    connection.initial,
+    now,
+    [],
+    unlimited,
+    0,
+    0
+  )
+  let #(initial_out, initial) = match initial_out {
+    [alone] -> {
+      let room = 1200 - bit_array.byte_size(alone)
+      let shared = _fitting(handshake_out, room, 0)
+      match shared {
+        0 -> {
+          let #(out, space, _) = _flush_space(
+            connection,
+            0,
+            connection.initial,
+            now,
+            [],
+            unlimited,
+            0,
+            1200
+          )
+          #(out, space)
+        }
+        _ -> {
+          let #(out, space, _) = _flush_space(
+            connection,
+            0,
+            connection.initial,
+            now,
+            [],
+            unlimited,
+            0,
+            1200 - shared
+          )
+          #(out, space)
+        }
+      }
+    }
+    _ -> {
+      let #(out, space, _) = _flush_space(
+        connection,
+        0,
+        connection.initial,
+        now,
+        [],
+        unlimited,
+        0,
+        1200
+      )
+      #(out, space)
+    }
+  }
+  let out = _coalesce(
+    list.concat(initial_out, handshake_out),
+    application_out,
+    <<>>,
+    []
+  )
+  let connection = _with_congestion(
+    connection,
+    Congestion(w.in_flight + used, w.window, w.threshold, w.recovery)
+  )
+  let connection = _with_recovery(
+    connection,
+    Recovery(
+      r.latest,
+      r.smoothed,
+      r.variance,
+      r.minimum,
+      r.sampled,
+      r.pto_count,
+      r.max_ack_delay,
+      r.ack_exponent,
+      0,
+      tokens - used,
+      now
+    )
+  )
+  // Before the client's address is proven, send at most three times what
+  // it sent (RFC 9000 section 8.1); held packets count as lost and go again.
+  let out = match connection.path.validated {
+    True -> out
+    False -> _within(out, connection.received * 3 - connection.sent_bytes, []).0
+  }
+  let sent = list.fold(out, 0, fn(total: Int, datagram: BitArray) {
+    total + bit_array.byte_size(datagram)
+  })
+  #(
+    out,
+    Connection(
+      connection.original,
+      connection.local,
+      connection.peer,
+      initial,
+      handshake,
+      application,
+      connection.identity,
+      connection.flight,
+      connection.connected,
+      connection.closed,
+      connection.streams,
+      connection.flow,
+      connection.received,
+      connection.sent_bytes + sent,
+      connection.keys,
+      connection.recovery,
+      connection.path
+    )
+  )
+}
+
+// A 1-RTT packet's own bytes: the first byte, an eight-byte connection ID,
+// a four-byte packet number and the AEAD tag.
+_short_overhead() -> Int {
+  29
+}
+
+// The stream bytes one STREAM frame carries: the datagram less the packet's
+// overhead, the frame's header (at most 19 bytes) and room for an ACK of
+// eight ranges (at most 80).
+_piece(mtu: Int) -> Int {
+  mtu - _short_overhead() - 19 - 80
+}
+
+// Datagram sizes to try after the one known to work: what a 1,500-byte
+// Ethernet MTU leaves for UDP over IPv6, then over IPv4. 0 when done.
+_next_probe(size: Int) -> Int {
+  match size {
+    1200 -> 1452
+    1452 -> 1472
+    _ -> 0
+  }
+}
+
+// Once the address is validated and the handshake confirmed, send one probe
+// at a time: a PING padded to the next size. An acknowledgement raises the
+// path's datagram size; a loss ends the search without counting as
+// congestion (RFC 8899, RFC 9000 section 14.3).
+_probe_mtu(connection: Connection, space: Space, now: Int, used: Int) -> #(
+  List(BitArray),
+  Space,
+  Int,
+  Connection
+) {
+  let p = connection.path
+  match #(
+    space.tx,
+    connection.connected && p.validated && !connection.closed && p.probe < 0 && p.probing > 0
+  ) {
+    #(Some(keys), True) -> {
+      let number = space.next
+      let header = 1 + bit_array.byte_size(connection.peer) + 4 + 16
+      let packet = _packet_bytes(
+        connection,
+        2,
+        keys,
+        number,
+        [PingFrame(), Padding(p.probing - header - 1)],
+        True,
+        0
+      )
+      let size = bit_array.byte_size(packet)
+      let s = space.sent
+      let space = Space(
+        space.rx,
+        space.tx,
+        number + 1,
+        space.largest,
+        space.ranges,
+        space.ack_due,
+        space.crypto_in,
+        space.crypto_held,
+        space.crypto_data,
+        space.crypto_out,
+        space.queue,
+        Sent(
+          s.packets.insert(number, #(now, size, [])),
+          s.oldest,
+          s.acked,
+          now,
+          s.loss_at
+        )
+      )
+      #(
+        [packet],
+        space,
+        used + size,
+        _with_mtu(connection, p.mtu, number, p.probing)
+      )
+    }
+    _ -> #([], space, used, connection)
+  }
+}
+
+_with_mtu(connection: Connection, mtu: Int, probe: Int, probing: Int) -> Connection {
+  let p = connection.path
+  _with_path(
+    connection,
+    Path(
+      p.validated,
+      p.challenge,
+      p.ids,
+      p.issued,
+      p.peer_ids,
+      p.peer_sequence,
+      p.peer_limit,
+      p.retried,
+      p.newest,
+      mtu,
+      probe,
+      probing
+    )
+  )
+}
+
+/// The largest datagram this connection sends: 1,200 bytes until path MTU
+/// discovery finds more room.
+max_datagram(connection: Connection) -> Int {
+  connection.path.mtu
+}
+
+// The bytes of the leading packets that fit in `room` together.
+_fitting(packets: List(BitArray), room: Int, total: Int) -> Int {
+  match packets {
+    [first, ..rest] if total + bit_array.byte_size(first) <= room -> _fitting(
+      rest,
+      room,
+      total + bit_array.byte_size(first)
+    )
+    _ -> total
+  }
+}
+
+// Long-header packets share datagrams of up to 1,200 bytes, and the first
+// 1-RTT packet joins the last of them if it fits: a short header has no
+// length, so it can only come last.
+_coalesce(
+  long: List(BitArray),
+  short: List(BitArray),
+  current: BitArray,
+  out: List(BitArray)
+) -> List(BitArray) {
+  match long {
+    [packet, ..rest] -> match current {
+      <<>> -> _coalesce(rest, short, packet, out)
+      _ -> match bit_array.byte_size(current) + bit_array.byte_size(packet) <= 1200 {
+        True -> _coalesce(rest, short, <<current:bits, packet:bits>>, out)
+        False -> _coalesce(rest, short, packet, [current, ..out])
+      }
+    }
+    [] -> match #(current, short) {
+      #(<<>>, _) -> list.concat(list.reverse(out), short)
+      #(_, [packet, ..rest]) -> match bit_array.byte_size(current) + bit_array.byte_size(
+        packet
+      ) <= 1200 {
+        True -> list.concat(
+          list.reverse([<<current:bits, packet:bits>>, ..out]),
+          rest
+        )
+        False -> list.concat(list.reverse([current, ..out]), short)
+      }
+      #(_, []) -> list.reverse([current, ..out])
+    }
+  }
+}
+
+// Update the keys before they protect too many packets.
+_auto_update(connection: Connection) -> Connection {
+  let p = connection.keys
+  match connection.connected && p.confirmed && connection.application.next - p.tx_since >= _update_interval() {
+    True -> _rotate(connection, -1)
+    False -> connection
+  }
+}
+
+// The pacing rate in bytes per millisecond: a quarter more than the
+// congestion window per smoothed round trip (RFC 9002 section 7.7).
+_rate(connection: Connection) -> Int {
+  int.max(
+    1,
+    _quotient(
+      connection.flow.congestion.window * 5,
+      4 * int.max(1, connection.recovery.smoothed)
+    )
+  )
+}
+
+// The pacer's smallest burst: ten full packets, the initial window.
+_burst() -> Int {
+  12000
+}
+
+// --- field updates for flow state ----------------------------------------------------------
+
+_with_sending(c: Connection, sending: Sending) -> Connection {
+  _with_flow(c, Flow(sending, c.flow.congestion, c.flow.receiving))
+}
+
+_with_congestion(c: Connection, congestion: Congestion) -> Connection {
+  _with_flow(c, Flow(c.flow.sending, congestion, c.flow.receiving))
+}
+
+_with_receiving(c: Connection, receiving: Receiving) -> Connection {
+  _with_flow(c, Flow(c.flow.sending, c.flow.congestion, receiving))
+}
+
+_with_flow(c: Connection, flow: Flow) -> Connection {
+  Connection(
+    c.original,
+    c.local,
+    c.peer,
+    c.initial,
+    c.handshake,
+    c.application,
+    c.identity,
+    c.flight,
+    c.connected,
+    c.closed,
+    c.streams,
+    flow,
+    c.received,
+    c.sent_bytes,
+    c.keys,
+    c.recovery,
+    c.path
+  )
+}
+
+_with_streams(c: Connection, streams: Dict(Int, Incoming)) -> Connection {
+  Connection(
+    c.original,
+    c.local,
+    c.peer,
+    c.initial,
+    c.handshake,
+    c.application,
+    c.identity,
+    c.flight,
+    c.connected,
+    c.closed,
+    streams,
+    c.flow,
+    c.received,
+    c.sent_bytes,
+    c.keys,
+    c.recovery,
+    c.path
+  )
+}
+
+// Queue control frames in the 1-RTT space.
+_queue(c: Connection, frames: List(Frame)) -> Connection {
+  _set(c, 2, _enqueue(c.application, frames))
+}
+
+_within(out: List(BitArray), budget: Int, acc: List(BitArray)) -> #(
+  List(BitArray),
+  List(BitArray)
+) {
+  match out {
+    [] -> #(list.reverse(acc), [])
+    [first, ..rest] -> match bit_array.byte_size(first) <= budget {
+      True -> _within(rest, budget - bit_array.byte_size(first), [first, ..acc])
+      False -> #(list.reverse(acc), out)
+    }
+  }
+}
+
+// Packets for one space while the budget (the congestion window left, for
+// 1-RTT) allows; an acknowledgement goes regardless. Returns the bytes of
+// the packets that count as in flight. `pad` is the size an ack-eliciting
+// Initial packet is padded to.
+_flush_space(
+  connection: Connection,
+  id: Int,
+  space: Space,
+  now: Int,
+  out: List(BitArray),
+  budget: Int,
+  used: Int,
+  pad: Int
+) -> #(List(BitArray), Space, Int) {
+  match space.tx {
+    None -> #(list.reverse(out), space, used)
+    Some(keys) -> {
+      let ack = match space.ack_due && space.ranges != [] {
+        True -> [_ack(space)]
+        False -> []
+      }
+      let queue = match budget > 0 {
+        True -> space.queue
+        False -> []
+      }
+      match #(ack, queue) {
+        #([], []) -> #(list.reverse(out), space, used)
+        _ -> {
+          let room = match id {
+            2 -> connection.path.mtu - _short_overhead()
+            _ -> 1100
+          }
+          let #(frames, rest) = _fill(
+            queue,
+            room - bit_array.byte_size(_frames_bytes(ack)),
+            []
+          )
+          let rest = match budget > 0 {
+            True -> rest
+            False -> space.queue
+          }
+          let all = list.concat(ack, frames)
+          let number = space.next
+          let packet = _packet_bytes(
+            connection,
+            id,
+            keys,
+            number,
+            all,
+            frames != [],
+            pad
+          )
+          let size = bit_array.byte_size(packet)
+          let s = space.sent
+          let #(sent, counted) = match frames {
+            [] -> #(s, 0)
+            _ -> #(
+              Sent(
+                s.packets.insert(number, #(now, size, frames)),
+                s.oldest,
+                s.acked,
+                now,
+                s.loss_at
+              ),
+              size
+            )
+          }
+          let space = Space(
+            space.rx,
+            space.tx,
+            number + 1,
+            space.largest,
+            space.ranges,
+            False,
+            space.crypto_in,
+            space.crypto_held,
+            space.crypto_data,
+            space.crypto_out,
+            rest,
+            sent
+          )
+          _flush_space(
+            connection,
+            id,
+            space,
+            now,
+            [packet, ..out],
+            budget - counted,
+            used + counted,
+            pad
+          )
+        }
+      }
+    }
+  }
+}
+
+// An acknowledgement of the newest eight ranges: older gaps were reported
+// before, and a bounded ACK always fits beside a full stream piece.
+_ack(space: Space) -> Frame {
+  Ack(space.largest, 0, list.take(space.ranges, 8))
+}
+
+// As many queued frames as fit in `budget` bytes, in order; a frame larger
+// than any budget goes alone.
+_fill(queue: List(Frame), budget: Int, acc: List(Frame)) -> #(
+  List(Frame),
+  List(Frame)
+) {
+  match queue {
+    [] -> #(list.reverse(acc), [])
+    [frame, ..rest] -> {
+      let size = quic.frame_size(frame)
+      match size <= budget || acc == [] {
+        True -> _fill(rest, budget - size, [frame, ..acc])
+        False -> #(list.reverse(acc), queue)
+      }
+    }
+  }
+}
+
+_frames_bytes(frames: List(Frame)) -> BitArray {
+  bit_array.concat(list.map(frames, quic.encode_frame))
+}
+
+// A protected packet with a four-byte packet number. An Initial packet that
+// asks for acknowledgement is padded to `pad` bytes. A 1-RTT packet carries
+// the current key phase.
+_packet_bytes(
+  connection: Connection,
+  id: Int,
+  keys: crypto.Keys,
+  number: Int,
+  frames: List(Frame),
+  eliciting: Bool,
+  pad: Int
+) -> BitArray {
+  let payload = _frames_bytes(frames)
+  match id {
+    2 -> {
+      let payload = _at_least(payload, 4)
+      let first = 0x43 + connection.keys.phase * 4
+      let header = <<first, connection.peer:bits, number:size(32)>>
+      crypto.protect(keys, header, 4, number, payload)
+    }
+    _ -> {
+      let kind = match id {
+        0 -> 0
+        _ -> 2
+      }
+      let ids = <<(bit_array.byte_size(connection.peer)), connection.peer:bits, (
+        bit_array.byte_size(connection.local)
+        ), connection.local: bits>>
+      let token = match id {
+        0 -> <<0>>
+        _ -> <<>>
+      }
+      let fixed = 1 + 4 + bit_array.byte_size(ids) + bit_array.byte_size(token) + 2 + 4 + 16
+      let payload = match id == 0 && eliciting && pad > 0 {
+        True -> _at_least(payload, pad - fixed)
+        False -> _at_least(payload, 4)
+      }
+      let length = 4 + bit_array.byte_size(payload) + 16
+      let header = <<(0xc3 + kind * 16), 1:size(32), ids:bits, token:bits, 1:size(
+        2
+        ), length: size(14), number: size(32)>>
+      crypto.protect(keys, header, 4, number, payload)
+    }
+  }
+}
+
+_at_least(payload: BitArray, size: Int) -> BitArray {
+  let short = size - bit_array.byte_size(payload)
+  match short > 0 {
+    True -> <<payload:bits, 0:size(short * 8)>>
+    False -> payload
+  }
+}
+
+_with_queue(space: Space, queue: List(Frame)) -> Space {
+  Space(
+    space.rx,
+    space.tx,
+    space.next,
+    space.largest,
+    space.ranges,
+    space.ack_due,
+    space.crypto_in,
+    space.crypto_held,
+    space.crypto_data,
+    space.crypto_out,
+    queue,
+    space.sent
+  )
+}
+
+_enqueue(space: Space, frames: List(Frame)) -> Space {
+  Space(
+    space.rx,
+    space.tx,
+    space.next,
+    space.largest,
+    space.ranges,
+    space.ack_due,
+    space.crypto_in,
+    space.crypto_held,
+    space.crypto_data,
+    space.crypto_out,
+    list.concat(space.queue, frames),
+    space.sent
+  )
+}
+
+// --- acknowledgements, loss and timers ----------------------------------------------------
+
+// An acknowledgement (RFC 9002 sections 5 and 6): forget what it covers,
+// take a round-trip sample from its largest packet if that is newly
+// acknowledged, and declare lost what is three packets or a little over a
+// round trip behind it. For 1-RTT, acknowledged bytes grow the congestion
+// window and a loss halves it, once per round trip.
+_acknowledged(
+  connection: Connection,
+  id: Int,
+  largest: Int,
+  delay: Int,
+  ranges: List(#(Int, Int)),
+  now: Int
+) -> Connection {
+  let space = _get(connection, id)
+  let s = space.sent
+  let sample = match s.packets.get(largest) {
+    Some(#(time, _, _)) -> Some(now - time)
+    None -> None
+  }
+  let #(packets, acked) = list.fold(
+    ranges,
+    #(s.packets, 0),
+    fn(found: #(Dict(Int, #(Int, Int, List(Frame))), Int), range: #(Int, Int)) {
+      _ack_range(
+        found.0,
+        int.max(range.0, s.oldest),
+        int.min(range.1, space.next - 1),
+        found.1
+      )
+    }
+  )
+  let r = connection.recovery
+  let r = match sample {
+    Some(latest) -> {
+      let ack_delay = match id {
+        2 -> int.min(
+          _quotient(delay * _power(r.ack_exponent, 1), 1000),
+          r.max_ack_delay
+        )
+        _ -> 0
+      }
+      _sample(r, latest, ack_delay)
+    }
+    None -> r
+  }
+  let r = match acked > 0 {
+    True -> Recovery(
+      r.latest,
+      r.smoothed,
+      r.variance,
+      r.minimum,
+      r.sampled,
+      0,
+      r.max_ack_delay,
+      r.ack_exponent,
+      r.probes,
+      r.tokens,
+      r.refilled
+    )
+    False -> r
+  }
+  let connection = _with_recovery(connection, r)
+  let space = Space(
+    space.rx,
+    space.tx,
+    space.next,
+    space.largest,
+    space.ranges,
+    space.ack_due,
+    space.crypto_in,
+    space.crypto_held,
+    space.crypto_data,
+    space.crypto_out,
+    space.queue,
+    Sent(packets, s.oldest, int.max(s.acked, largest), s.last, s.loss_at)
+  )
+  let connection = _set(connection, id, space)
+  let connection = match id {
+    2 -> {
+      let w = connection.flow.congestion
+      let in_flight = int.max(0, w.in_flight - acked)
+      let window = match largest < w.recovery {
+        // Packets sent before the last reduction do not grow the window.
+        True -> w.window
+        False -> match w.window < w.threshold {
+          True -> w.window + acked
+          False -> w.window + _quotient(1200 * acked, w.window)
+        }
+      }
+      let p = connection.keys
+      let connection = match largest >= p.tx_since && !p.confirmed {
+        True -> _with_phases(
+          connection,
+          Phases(
+            p.phase,
+            p.rx_secret,
+            p.tx_secret,
+            p.next_rx,
+            p.previous_rx,
+            p.rx_since,
+            p.tx_since,
+            True,
+            p.early
+          )
+        )
+        False -> connection
+      }
+      _with_congestion(
+        connection,
+        Congestion(in_flight, window, w.threshold, w.recovery)
+      )
+    }
+    _ -> connection
+  }
+  let p = connection.path
+  let connection = match id == 2 && p.probe >= 0 && list.any(
+    ranges,
+    fn(range: #(Int, Int)) { p.probe >= range.0 && p.probe <= range.1 }
+  ) {
+    True -> _with_mtu(connection, p.probing, -1, _next_probe(p.probing))
+    False -> connection
+  }
+  _detect_lost(connection, id, now)
+}
+
+// Remove the packets numbered `from` to `to` that are still in flight;
+// counts their bytes.
+_ack_range(
+  packets: Dict(Int, #(Int, Int, List(Frame))),
+  from: Int,
+  to: Int,
+  bytes: Int
+) -> #(Dict(Int, #(Int, Int, List(Frame))), Int) {
+  match from > to {
+    True -> #(packets, bytes)
+    False -> match packets.get(from) {
+      Some(#(_, size, _)) -> _ack_range(
+        packets.delete(from),
+        from + 1,
+        to,
+        bytes + size
+      )
+      None -> _ack_range(packets, from + 1, to, bytes)
+    }
+  }
+}
+
+// A round-trip sample (RFC 9002 section 5.3), less the peer's acknowledgement
+// delay when that leaves at least the minimum.
+_sample(r: Recovery, latest: Int, ack_delay: Int) -> Recovery {
+  match r.sampled {
+    False -> Recovery(
+      latest,
+      latest,
+      _quotient(latest, 2),
+      latest,
+      True,
+      r.pto_count,
+      r.max_ack_delay,
+      r.ack_exponent,
+      r.probes,
+      r.tokens,
+      r.refilled
+    )
+    True -> {
+      let minimum = int.min(r.minimum, latest)
+      let adjusted = match latest >= minimum + ack_delay {
+        True -> latest - ack_delay
+        False -> latest
+      }
+      let variance = _quotient(
+        3 * r.variance + int.abs(r.smoothed - adjusted),
+        4
+      )
+      let smoothed = _quotient(7 * r.smoothed + adjusted, 8)
+      Recovery(
+        latest,
+        smoothed,
+        variance,
+        minimum,
+        True,
+        r.pto_count,
+        r.max_ack_delay,
+        r.ack_exponent,
+        r.probes,
+        r.tokens,
+        r.refilled
+      )
+    }
+  }
+}
+
+// How long after it was sent an unacknowledged packet below the largest
+// acknowledged one counts as lost: nine eighths of a round trip, at least a
+// millisecond (RFC 9002 section 6.1.2).
+_loss_delay(r: Recovery) -> Int {
+  int.max(1, _quotient(9 * int.max(r.latest, r.smoothed), 8))
+}
+
+// Declare lost what is three packets or the loss delay behind the largest
+// acknowledged packet, send its frames again, and set when the next would be
+// lost. A loss halves the 1-RTT congestion window, once per round trip, and
+// losses spread over three probe timeouts collapse it to the minimum
+// (persistent congestion, RFC 9002 section 7.6).
+_detect_lost(connection: Connection, id: Int, now: Int) -> Connection {
+  let space = _get(connection, id)
+  let s = space.sent
+  let r = connection.recovery
+  let delay = _loss_delay(r)
+  let #(lost, loss_at) = _find_lost(
+    s.packets,
+    s.oldest,
+    s.acked,
+    now - delay,
+    delay,
+    [],
+    -1
+  )
+  let packets = list.fold(
+    lost,
+    s.packets,
+    fn(all: Dict(Int, #(Int, Int, List(Frame))), entry: #(
+      Int,
+      #(Int, Int, List(Frame))
+    )) { all.delete(entry.0) }
+  )
+  let resent = list.flat_map(
+    list.reverse(lost),
+    fn(entry: #(Int, #(Int, Int, List(Frame)))) { entry.1.2 }
+  )
+  let space = Space(
+    space.rx,
+    space.tx,
+    space.next,
+    space.largest,
+    space.ranges,
+    space.ack_due,
+    space.crypto_in,
+    space.crypto_held,
+    space.crypto_data,
+    space.crypto_out,
+    list.concat(resent, space.queue),
+    Sent(
+      packets,
+      _settled(packets, s.oldest, space.next),
+      s.acked,
+      s.last,
+      loss_at
+    )
+  )
+  let connection = _set(connection, id, space)
+  // A lost probe only says the path is no wider than it was.
+  let p = connection.path
+  let #(connection, lost) = match id == 2 && p.probe >= 0 && list.any(
+    lost,
+    fn(entry: #(Int, #(Int, Int, List(Frame)))) { entry.0 == p.probe }
+  ) {
+    True -> #(
+      _with_mtu(connection, p.mtu, -1, 0),
+      list.filter(lost, fn(entry: #(Int, #(Int, Int, List(Frame)))) {
+        entry.0 != p.probe
+      })
+    )
+    False -> #(connection, lost)
+  }
+  match #(id, lost) {
+    #(2, [_, ..]) -> {
+      let w = connection.flow.congestion
+      let bytes = list.fold(
+        lost,
+        0,
+        fn(total: Int, entry: #(Int, #(Int, Int, List(Frame)))) { total + entry.1.1 }
+      )
+      let in_flight = int.max(0, w.in_flight - bytes)
+      let times = list.map(lost, fn(entry: #(Int, #(Int, Int, List(Frame)))) {
+        entry.1.0
+      })
+      let assert Some(first) = list.reduce(times, int.min)
+      let assert Some(last) = list.reduce(times, int.max)
+      let persistent = r.sampled && last - first > _probe_timeout(connection, 2) * 3
+      let reduce = list.any(lost, fn(entry: #(Int, #(Int, Int, List(Frame)))) {
+        entry.0 >= w.recovery
+      })
+      let congestion = match #(persistent, reduce) {
+        #(True, _) -> Congestion(
+          in_flight,
+          _minimum_window(),
+          int.max(_quotient(w.window, 2), _minimum_window()),
+          space.next
+        )
+        #(_, True) -> {
+          let window = int.max(_quotient(w.window, 2), _minimum_window())
+          Congestion(in_flight, window, window, space.next)
+        }
+        _ -> Congestion(in_flight, w.window, w.threshold, w.recovery)
+      }
+      _with_congestion(connection, congestion)
+    }
+    _ -> connection
+  }
+}
+
+// Walk the packets in flight below the largest acknowledged: those sent at
+// or before `before`, or three or more below it, are lost; the earliest time
+// another would be is kept (-1 for none).
+_find_lost(
+  packets: Dict(Int, #(Int, Int, List(Frame))),
+  number: Int,
+  acked: Int,
+  before: Int,
+  delay: Int,
+  lost: List(#(Int, #(Int, Int, List(Frame)))),
+  loss_at: Int
+) -> #(List(#(Int, #(Int, Int, List(Frame)))), Int) {
+  match number >= acked {
+    True -> #(lost, loss_at)
+    False -> match packets.get(number) {
+      None -> _find_lost(
+        packets,
+        number + 1,
+        acked,
+        before,
+        delay,
+        lost,
+        loss_at
+      )
+      Some(entry) -> match entry.0 <= before || number + 3 <= acked {
+        True -> _find_lost(
+          packets,
+          number + 1,
+          acked,
+          before,
+          delay,
+          [#(number, entry), ..lost],
+          loss_at
+        )
+        False -> {
+          let at = entry.0 + delay
+          let loss_at = match loss_at < 0 || at < loss_at {
+            True -> at
+            False -> loss_at
+          }
+          _find_lost(packets, number + 1, acked, before, delay, lost, loss_at)
+        }
+      }
+    }
+  }
+}
+
+// The lowest packet number that may still be in flight.
+_settled(packets: Dict(Int, #(Int, Int, List(Frame))), oldest: Int, next: Int) -> Int {
+  match oldest < next && !packets.has_key(oldest) {
+    True -> _settled(packets, oldest + 1, next)
+    False -> oldest
+  }
+}
+
+_power(count: Int, value: Int) -> Int {
+  match count <= 0 {
+    True -> value
+    False -> _power(count - 1, value * 2)
+  }
+}
+
+/// The probe timeout of a packet number space, in milliseconds (RFC 9002
+/// section 6.2.1): the smoothed round trip, four times its variation, and for
+/// 1-RTT the peer's max_ack_delay; it doubles with each timeout that passes
+/// without an acknowledgement.
+probe_timeout(connection: Connection, space: Int) -> Int {
+  let r = connection.recovery
+  let base = r.smoothed + int.max(4 * r.variance, 1) + match space {
+    2 -> r.max_ack_delay
+    _ -> 0
+  }
+  _power(int.min(r.pto_count, 16), base)
+}
+
+_probe_timeout(connection: Connection, space: Int) -> Int {
+  probe_timeout(connection, space)
+}
+
+/// Run the timers that are due: declare lost what the loss timer waited for,
+/// or after a probe timeout send probes (RFC 9002 section 6.2.4): the frames
+/// of the oldest packets in flight again, in up to two packets that may exceed
+/// the congestion window. Then send whatever the pacer now allows.
+on_timeout(connection: Connection, now: Int) -> #(List(BitArray), Connection) {
+  let spaces = [0, 1, 2]
+  let lossy = list.find(spaces, fn(id: Int) {
+    let at = _get(connection, id).sent.loss_at
+    at >= 0 && at <= now
+  })
+  let connection = match lossy {
+    Some(id) -> _detect_lost(connection, id, now)
+    None -> match list.find(spaces, fn(id: Int) {
+      match _deadline(connection, id) {
+        Some(at) -> at <= now
+        None -> False
+      }
+    }) {
+      Some(id) -> _probe(connection, id)
+      None -> connection
+    }
+  }
+  flush(connection, now)
+}
+
+// A probe timeout in a space: the next timeout waits twice as long. Initial
+// and Handshake data is small and all of it goes again; for 1-RTT, the frames
+// of the two oldest packets.
+_probe(connection: Connection, id: Int) -> Connection {
+  let space = _get(connection, id)
+  let s = space.sent
+  let entries = list.sort_by(
+    s.packets.to_list(),
+    fn(a: #(Int, #(Int, Int, List(Frame))), b: #(Int, #(Int, Int, List(Frame)))) {
+      int.compare(a.0, b.0)
+    }
+  )
+  let probed = match id {
+    2 -> list.take(entries, 2)
+    _ -> entries
+  }
+  let packets = list.fold(
+    probed,
+    s.packets,
+    fn(all: Dict(Int, #(Int, Int, List(Frame))), entry: #(
+      Int,
+      #(Int, Int, List(Frame))
+    )) { all.delete(entry.0) }
+  )
+  let frames = list.flat_map(
+    probed,
+    fn(entry: #(Int, #(Int, Int, List(Frame)))) { entry.1.2 }
+  )
+  let bytes = list.fold(
+    probed,
+    0,
+    fn(total: Int, entry: #(Int, #(Int, Int, List(Frame)))) { total + entry.1.1 }
+  )
+  let space = Space(
+    space.rx,
+    space.tx,
+    space.next,
+    space.largest,
+    space.ranges,
+    space.ack_due,
+    space.crypto_in,
+    space.crypto_held,
+    space.crypto_data,
+    space.crypto_out,
+    list.concat(frames, space.queue),
+    Sent(
+      packets,
+      _settled(packets, s.oldest, space.next),
+      s.acked,
+      s.last,
+      s.loss_at
+    )
+  )
+  let connection = _set(connection, id, space)
+  let r = connection.recovery
+  let connection = _with_recovery(
+    connection,
+    Recovery(
+      r.latest,
+      r.smoothed,
+      r.variance,
+      r.minimum,
+      r.sampled,
+      r.pto_count + 1,
+      r.max_ack_delay,
+      r.ack_exponent,
+      2,
+      r.tokens,
+      r.refilled
+    )
+  )
+  match id {
+    2 -> {
+      let w = connection.flow.congestion
+      _with_congestion(
+        connection,
+        Congestion(
+          int.max(0, w.in_flight - bytes),
+          w.window,
+          w.threshold,
+          w.recovery
+        )
+      )
+    }
+    _ -> connection
+  }
+}
+
+// When a space's probe timeout falls, if it has ack-eliciting packets in
+// flight.
+_deadline(connection: Connection, id: Int) -> Option(Int) {
+  let s = _get(connection, id).sent
+  match s.packets.is_empty() {
+    True -> None
+    False -> Some(s.last + probe_timeout(connection, id))
+  }
+}
+
+/// When `on_timeout` should next run: a loss timer, a probe timeout, or the
+/// pacer letting the next packet go. None when nothing waits.
+next_timeout(connection: Connection) -> Option(Int) {
+  let timers = list.flat_map([0, 1, 2], fn(id: Int) {
+    let at = _get(connection, id).sent.loss_at
+    match at >= 0 {
+      True -> [at]
+      False -> match _deadline(connection, id) {
+        Some(at) -> [at]
+        None -> []
+      }
+    }
+  })
+  let w = connection.flow.congestion
+  let r = connection.recovery
+  let paced = match connection.application.queue != [] && w.window > w.in_flight && r.tokens < 1200 {
+    True -> [
+      r.refilled + int.max(1, _quotient(1200 - r.tokens, _rate(connection)) + 1)
+    ]
+    False -> []
+  }
+  list.reduce(list.concat(timers, paced), int.min)
+}
+
+// --- closing -------------------------------------------------------------------------------------
+
+/// Close with a transport error code, telling the peer.
+close(connection: Connection, code: Int, reason: String, now: Int) -> #(
+  List(BitArray),
+  Connection
+) {
+  let frame = ConnectionClose(False, code, 0, reason)
+  let id = match #(connection.connected, connection.handshake.tx) {
+    #(True, _) -> 2
+    #(False, Some(_)) -> 1
+    _ -> 0
+  }
+  let space = _get(connection, id)
+  let connection = _set(
+    connection,
+    id,
+    Space(
+      space.rx,
+      space.tx,
+      space.next,
+      space.largest,
+      space.ranges,
+      space.ack_due,
+      space.crypto_in,
+      space.crypto_held,
+      space.crypto_data,
+      space.crypto_out,
+      [frame],
+      space.sent
+    )
+  )
+  let #(out, connection) = flush(connection, now)
+  #(out, _closed(connection))
+}
+
+/// Close because of an error the application found, such as an HTTP/3
+/// error: CONNECTION_CLOSE of the application kind, sent by the next flush.
+fail(connection: Connection, code: Int, reason: String) -> Connection {
+  let #(connection, _) = _close_with(connection, True, code, reason, [])
+  connection
+}
+
+// An error found while reading: queue CONNECTION_CLOSE in the highest space
+// both ends have keys for, and stop reading. The flush that follows every
+// `receive` sends it.
+_close(connection: Connection, code: Int, reason: String, events: List(Event)) -> #(
+  Connection,
+  List(Event)
+) {
+  _close_with(connection, False, code, reason, events)
+}
+
+_close_with(
+  connection: Connection,
+  application: Bool,
+  code: Int,
+  reason: String,
+  events: List(Event)
+) -> #(Connection, List(Event)) {
+  let frame = ConnectionClose(application, code, 0, reason)
+  let id = match #(connection.connected, connection.handshake.tx) {
+    #(True, _) -> 2
+    #(False, Some(_)) -> 1
+    _ -> 0
+  }
+  let space = _get(connection, id)
+  let connection = _set(
+    connection,
+    id,
+    Space(
+      space.rx,
+      space.tx,
+      space.next,
+      space.largest,
+      space.ranges,
+      space.ack_due,
+      space.crypto_in,
+      space.crypto_held,
+      space.crypto_data,
+      space.crypto_out,
+      [frame],
+      space.sent
+    )
+  )
+  #(_closed(connection), [Closed(code, reason), ..events])
+}
+
+_closed(c: Connection) -> Connection {
+  Connection(
+    c.original,
+    c.local,
+    c.peer,
+    c.initial,
+    c.handshake,
+    c.application,
+    c.identity,
+    c.flight,
+    c.connected,
+    True,
+    c.streams,
+    c.flow,
+    c.received,
+    c.sent_bytes,
+    c.keys,
+    c.recovery,
+    c.path
+  )
+}
+
+// --- field updates ----------------------------------------------------------------------------
+
+_get(connection: Connection, id: Int) -> Space {
+  match id {
+    0 -> connection.initial
+    1 -> connection.handshake
+    _ -> connection.application
+  }
+}
+
+_set(c: Connection, id: Int, space: Space) -> Connection {
+  match id {
+    0 -> Connection(
+      c.original,
+      c.local,
+      c.peer,
+      space,
+      c.handshake,
+      c.application,
+      c.identity,
+      c.flight,
+      c.connected,
+      c.closed,
+      c.streams,
+      c.flow,
+      c.received,
+      c.sent_bytes,
+      c.keys,
+      c.recovery,
+      c.path
+    )
+    1 -> Connection(
+      c.original,
+      c.local,
+      c.peer,
+      c.initial,
+      space,
+      c.application,
+      c.identity,
+      c.flight,
+      c.connected,
+      c.closed,
+      c.streams,
+      c.flow,
+      c.received,
+      c.sent_bytes,
+      c.keys,
+      c.recovery,
+      c.path
+    )
+    _ -> Connection(
+      c.original,
+      c.local,
+      c.peer,
+      c.initial,
+      c.handshake,
+      space,
+      c.identity,
+      c.flight,
+      c.connected,
+      c.closed,
+      c.streams,
+      c.flow,
+      c.received,
+      c.sent_bytes,
+      c.keys,
+      c.recovery,
+      c.path
+    )
+  }
+}
+
+_count_received(c: Connection, size: Int) -> Connection {
+  Connection(
+    c.original,
+    c.local,
+    c.peer,
+    c.initial,
+    c.handshake,
+    c.application,
+    c.identity,
+    c.flight,
+    c.connected,
+    c.closed,
+    c.streams,
+    c.flow,
+    c.received + size,
+    c.sent_bytes,
+    c.keys,
+    c.recovery,
+    c.path
+  )
+}
+
+/// The handshake's flight and secrets, once the ClientHello has been
+/// answered. For diagnostics and key logging.
+handshake_flight(connection: Connection) -> Option(tls.Flight) {
+  connection.flight
+}
+
+/// Abandon sending on a stream (RESET_STREAM with `code`): what waits is
+/// dropped, and so is whatever is sent on it later; a `send` with `fin`
+/// forgets the stream.
+reset(connection: Connection, stream: Int, code: Int) -> Connection {
+  _stop(connection, stream, code)
+}
+
+/// Ask the peer to stop sending on a stream (STOP_SENDING with `code`); what
+/// it sends meanwhile is still counted, and dropped by the caller.
+stop(connection: Connection, stream: Int, code: Int) -> Connection {
+  _queue(connection, [StopSending(stream, code)])
+}
+
+/// From now on, a stream's window grows only as the application reports
+/// bytes consumed with `consume`, not as they are delivered: a slow reader
+/// holds the peer back. Bytes delivered so far count as consumed.
+manual(connection: Connection, stream: Int) -> Connection {
+  match connection.streams.get(stream) {
+    Some(found) if found.consumed < 0 -> _with_streams(
+      connection,
+      connection.streams.insert(
+        stream,
+        Incoming(found.next, found.held, found.limit, found.highest, found.next)
+      )
+    )
+    _ -> connection
+  }
+}
+
+/// The application consumed `size` delivered bytes of a `manual` stream;
+/// the peer may send more once half the window is used.
+consume(connection: Connection, stream: Int, size: Int) -> Connection {
+  match connection.streams.get(stream) {
+    Some(found) if found.consumed >= 0 -> {
+      let consumed = found.consumed + size
+      match found.limit - consumed < _quotient(_stream_window(), 2) {
+        True -> {
+          let limit = consumed + _stream_window()
+          _with_streams(
+            _queue(connection, [MaxStreamData(stream, limit)]),
+            connection.streams.insert(
+              stream,
+              Incoming(found.next, found.held, limit, found.highest, consumed)
+            )
+          )
+        }
+        False -> _with_streams(
+          connection,
+          connection.streams.insert(
+            stream,
+            Incoming(
+              found.next,
+              found.held,
+              found.limit,
+              found.highest,
+              consumed
+            )
+          )
+        )
+      }
+    }
+    _ -> connection
+  }
+}
+
+_with_phases(c: Connection, keys: Phases) -> Connection {
+  Connection(
+    c.original,
+    c.local,
+    c.peer,
+    c.initial,
+    c.handshake,
+    c.application,
+    c.identity,
+    c.flight,
+    c.connected,
+    c.closed,
+    c.streams,
+    c.flow,
+    c.received,
+    c.sent_bytes,
+    keys,
+    c.recovery,
+    c.path
+  )
+}
+
+_with_recovery(c: Connection, recovery: Recovery) -> Connection {
+  Connection(
+    c.original,
+    c.local,
+    c.peer,
+    c.initial,
+    c.handshake,
+    c.application,
+    c.identity,
+    c.flight,
+    c.connected,
+    c.closed,
+    c.streams,
+    c.flow,
+    c.received,
+    c.sent_bytes,
+    c.keys,
+    recovery,
+    c.path
+  )
+}
+
+_with_path(c: Connection, path: Path) -> Connection {
+  Connection(
+    c.original,
+    c.local,
+    c.peer,
+    c.initial,
+    c.handshake,
+    c.application,
+    c.identity,
+    c.flight,
+    c.connected,
+    c.closed,
+    c.streams,
+    c.flow,
+    c.received,
+    c.sent_bytes,
+    c.keys,
+    c.recovery,
+    path
+  )
+}
+
+// --- key update -------------------------------------------------------------------------------
+
+/// The key phase 1-RTT packets are protected with, 0 or 1. It flips with
+/// every key update, whichever end starts it.
+key_phase(connection: Connection) -> Int {
+  connection.keys.phase
+}
+
+/// Start a key update (RFC 9001 section 6.1): new 1-RTT keys in both
+/// directions from the next packet on. An error before the handshake is
+/// confirmed, or while no packet sent with the current keys has been
+/// acknowledged. The connection also updates by itself before its keys have
+/// protected a million packets, well inside AES-GCM's limits.
+///
+/// ```pooka
+/// let assert Ok(c) = connection.update_keys(c)
+/// ```
+update_keys(connection: Connection) -> Result(Connection, Nil) {
+  match connection.connected && connection.keys.confirmed && connection.keys.next_rx != None {
+    True -> Ok(_rotate(connection, -1))
+    False -> Error(Nil)
+  }
+}
+
+// Packets this end protects with one set of keys before it updates them.
+_update_interval() -> Int {
+  1000000
+}
+
+// Move both directions to the next key phase. `since` is the first packet
+// number received in the new phase, or -1 when this end starts the update
+// and none has arrived yet.
+_rotate(connection: Connection, since: Int) -> Connection {
+  let p = connection.keys
+  let space = connection.application
+  match #(space.rx, space.tx, p.next_rx) {
+    #(Some(rx), Some(tx), Some(next)) -> {
+      let rx_secret = crypto.next_secret(p.rx_secret)
+      let tx_secret = crypto.next_secret(p.tx_secret)
+      let space = Space(
+        Some(next),
+        Some(crypto.updated(tx, tx_secret)),
+        space.next,
+        space.largest,
+        space.ranges,
+        space.ack_due,
+        space.crypto_in,
+        space.crypto_held,
+        space.crypto_data,
+        space.crypto_out,
+        space.queue,
+        space.sent
+      )
+      _with_phases(
+        _set(connection, 2, space),
+        Phases(
+          1 - p.phase,
+          rx_secret,
+          tx_secret,
+          Some(crypto.updated(next, crypto.next_secret(rx_secret))),
+          Some(rx),
+          since,
+          space.next,
+          False,
+          p.early
+        )
+      )
+    }
+    _ -> connection
+  }
+}
+
+// --- paths and connection IDs ----------------------------------------------------------------
+
+// The client's address is proven: nothing limits what is sent to it.
+_validated(connection: Connection) -> Connection {
+  let p = connection.path
+  match p.validated {
+    True -> connection
+    False -> _with_path(
+      connection,
+      Path(
+        True,
+        p.challenge,
+        p.ids,
+        p.issued,
+        p.peer_ids,
+        p.peer_sequence,
+        p.peer_limit,
+        p.retried,
+        p.newest,
+        p.mtu,
+        p.probe,
+        p.probing
+      )
+    )
+  }
+}
+
+// The peer moved: challenge the new address, count what may be sent to it
+// from the datagram that arrived, start congestion control and the round-trip
+// estimate afresh (RFC 9000 section 9.4), and change to a fresh connection ID
+// for the peer if it gave one, retiring the old (section 9.5).
+_migrate(connection: Connection, size: Int) -> Connection {
+  let p = connection.path
+  let challenge = _Otp.random(8)
+  let spare = list.filter(p.peer_ids.keys(), fn(sequence: Int) {
+    sequence > p.peer_sequence
+  })
+  let #(connection, peer_sequence) = match list.reduce(spare, int.min) {
+    Some(sequence) -> {
+      let assert Some(id) = p.peer_ids.get(sequence)
+      let c = connection
+      #(
+        _queue(
+          Connection(
+            c.original,
+            c.local,
+            id,
+            c.initial,
+            c.handshake,
+            c.application,
+            c.identity,
+            c.flight,
+            c.connected,
+            c.closed,
+            c.streams,
+            c.flow,
+            c.received,
+            c.sent_bytes,
+            c.keys,
+            c.recovery,
+            c.path
+          ),
+          [OtherFrame(25, quic.encode_varint(p.peer_sequence))]
+        ),
+        sequence
+      )
+    }
+    None -> #(connection, p.peer_sequence)
+  }
+  let connection = _queue(connection, [OtherFrame(26, challenge)])
+  let r = connection.recovery
+  let c = _with_congestion(
+    connection,
+    Congestion(0, 12000, 4611686018427387904, connection.application.next)
+  )
+  Connection(
+    c.original,
+    c.local,
+    c.peer,
+    c.initial,
+    c.handshake,
+    c.application,
+    c.identity,
+    c.flight,
+    c.connected,
+    c.closed,
+    c.streams,
+    c.flow,
+    size,
+    0,
+    c.keys,
+    Recovery(
+      0,
+      333,
+      166,
+      0,
+      False,
+      0,
+      r.max_ack_delay,
+      r.ack_exponent,
+      0,
+      _burst(),
+      r.refilled
+    ),
+    Path(
+      False,
+      Some(challenge),
+      p.ids,
+      p.issued,
+      p.peer_ids.delete(p.peer_sequence),
+      peer_sequence,
+      p.peer_limit,
+      p.retried,
+      p.newest,
+      // A new path starts again from 1,200 bytes.
+      1200,
+      -1,
+      _next_probe(1200)
+    )
+  )
+}
+
+// Issue connection IDs until the peer holds as many as it accepts, at most
+// four (RFC 9000 section 5.1.1).
+_issue_ids(connection: Connection) -> Connection {
+  let p = connection.path
+  match p.ids.size() < int.min(p.peer_limit, 4) {
+    False -> connection
+    True -> {
+      let id = _Otp.random(8)
+      let frame = NewConnectionId(p.issued, 0, id, _Otp.random(16))
+      _issue_ids(
+        _with_path(
+          _queue(connection, [frame]),
+          Path(
+            p.validated,
+            p.challenge,
+            p.ids.insert(p.issued, id),
+            p.issued + 1,
+            p.peer_ids,
+            p.peer_sequence,
+            p.peer_limit,
+            p.retried,
+            p.newest,
+            p.mtu,
+            p.probe,
+            p.probing
+          )
+        )
+      )
+    }
+  }
+}
+
+_newest(connection: Connection, newest: Bool) -> Connection {
+  let p = connection.path
+  _with_path(
+    connection,
+    Path(
+      p.validated,
+      p.challenge,
+      p.ids,
+      p.issued,
+      p.peer_ids,
+      p.peer_sequence,
+      p.peer_limit,
+      p.retried,
+      newest,
+      p.mtu,
+      p.probe,
+      p.probing
+    )
+  )
+}

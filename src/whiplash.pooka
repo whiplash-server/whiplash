@@ -1,0 +1,5465 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//// Whiplash: an HTTP server that speaks every version a browser does.
+////
+//// One port answers HTTP/1.1 and HTTP/2 (h2c, by prior knowledge). With a
+//// certificate it answers HTTP/1.1 and HTTP/2 over TLS, chosen by ALPN, and
+//// HTTP/3 over QUIC on the same port number. WebSockets ride on all three.
+////
+//// ```pooka
+//// import pooka/http
+//// import pooka/otp
+//// import whiplash
+////
+//// handle(request: http.Request) -> http.Response {
+////   match request.segments() {
+////     [] -> http.text(200, "Hello, Joe!")
+////     ["birds", name] -> http.text(200, "Hello, " + name)
+////     _ -> http.text(404, "Nobody here")
+////   }
+//// }
+////
+//// main() {
+////   let assert Ok(_) = whiplash.start(whiplash.options(8080), handle)
+////   otp.sleep_forever()
+//// }
+//// ```
+////
+//// The protocols live on the Pooka side of the socket, in sans-IO modules
+//// (`whiplash/http1`, `whiplash/http2`, `whiplash/http3` and their
+//// friends). OTP supervises the listener, the acceptors and a temporary
+//// process per connection, so a crash takes down one conversation, never
+//// the server. HTTP/2 and HTTP/3 handlers run in bounded linked workers:
+//// one slow stream cannot hold up its neighbours.
+module whiplash
+
+import pooka/dict.{Dict}
+import whiplash/hpack
+import pooka/http
+import whiplash/http1
+import whiplash/http2
+import whiplash/http3
+import whiplash/quic as quic_wire
+import whiplash/quic/connection as quic
+import whiplash/quic/tls as quic_tls
+import whiplash/socket
+import whiplash/body
+import whiplash/hpack/fields as field_rules
+import whiplash/websocket/route as upgrade
+import pooka/otp
+import pooka/otp/server as worker
+import pooka/otp/supervisor
+import pooka/bit_array
+import pooka/int
+import pooka/list
+import pooka/string
+import pooka/uri
+
+/// How a server listens and what it will put up with: the port (0 picks a
+/// free one), how many acceptors wait for connections, how many connections
+/// are admitted at once, the largest request body in bytes, and the
+/// milliseconds a request may take or a connection may sit idle. The
+/// deadline covers the whole request; it is not extended byte by byte.
+///
+/// `options(port)` fills in sensible limits; build `Options` yourself when
+/// you need others.
+///
+/// ```pooka
+/// let roomy = whiplash.Options(8080, 8, 4096, 67108864, 60000)
+/// ```
+class Options(
+  port: Int,
+  acceptors: Int,
+  max_connections: Int,
+  max_body: Int,
+  request_timeout: Int
+) {
+  /// The interface the server listens on. Loopback unless changed with
+  /// `with_address`, so nothing is reachable from other machines by accident.
+  address() -> String {
+    "127.0.0.1"
+  }
+
+  /// Listen on another interface: an IPv4 or IPv6 address, `"0.0.0.0"` for
+  /// every IPv4 interface or `"::"` for every interface. TLS and HTTP/3 use
+  /// the same address.
+  ///
+  /// ```pooka
+  /// let settings = whiplash.options(8080).with_address("0.0.0.0")
+  /// ```
+  with_address(address: String) -> Options {
+    _Configured(
+      port,
+      acceptors,
+      max_connections,
+      max_body,
+      request_timeout,
+      address,
+      retry()
+    )
+  }
+
+  /// Whether HTTP/3 clients must prove their address with a Retry before the
+  /// server does any handshake work for them (RFC 9000 section 8.1.2). Off
+  /// unless changed with `with_retry`.
+  retry() -> Bool {
+    False
+  }
+
+  /// Answer every new HTTP/3 client with a Retry first. It costs each new
+  /// connection one round trip, and spares the server the work of a
+  /// handshake for a datagram with a forged source address: worth it for a
+  /// server exposed to floods.
+  ///
+  /// ```pooka
+  /// let settings = whiplash.options(8443).with_address("::").with_retry()
+  /// ```
+  with_retry() -> Options {
+    _Configured(
+      port,
+      acceptors,
+      max_connections,
+      max_body,
+      request_timeout,
+      address(),
+      True
+    )
+  }
+}
+
+class _Configured is Options {
+  let bound: String
+  let retrying: Bool
+
+  new(
+    port: Int,
+    acceptors: Int,
+    max_connections: Int,
+    max_body: Int,
+    request_timeout: Int,
+    bound: String,
+    retrying: Bool
+  ) {
+    super.new(port, acceptors, max_connections, max_body, request_timeout)
+    self.bound = bound
+    self.retrying = retrying
+  }
+
+  address() -> String {
+    bound
+  }
+
+  with_address(address: String) -> Options {
+    _Configured(
+      port,
+      acceptors,
+      max_connections,
+      max_body,
+      request_timeout,
+      address,
+      retrying
+    )
+  }
+
+  retry() -> Bool {
+    retrying
+  }
+
+  with_retry() -> Options {
+    _Configured(
+      port,
+      acceptors,
+      max_connections,
+      max_body,
+      request_timeout,
+      bound,
+      True
+    )
+  }
+}
+
+/// Certificate and private key paths for an OTP TLS listener.
+class Tls(certificate: String, key: String)
+
+/// Application routes stay typed: ordinary requests return HTTP responses;
+/// WebSocket upgrades select an optional conversation handler.
+class Application(
+  handle: fn(http.Request) -> http.Response,
+  websocket: fn(http.Request) -> Option(upgrade.Route)
+) {
+  stream(request: http.Request) -> Option(body.Stream) {
+    None
+  }
+
+  upload(request: http.Request) -> Option(
+    fn(http.Request, body.Reader) -> http.Response
+  ) {
+    None
+  }
+
+  /// Whether any upload routes exist; without them, no request is examined
+  /// before its body has arrived.
+  has_uploads() -> Bool {
+    False
+  }
+
+  /// Routes whose responses are produced a piece at a time.
+  with_streaming(routes: fn(http.Request) -> Option(body.Stream)) -> Application {
+    _Routed(
+      handle,
+      websocket,
+      routes,
+      fn(request) { upload(request) },
+      has_uploads()
+    )
+  }
+
+  /// Routes that read their request body as it arrives. The handler gets the
+  /// request with an empty body, and a Reader for the body itself.
+  with_uploads(
+    routes: fn(http.Request) -> Option(
+      fn(http.Request, body.Reader) -> http.Response
+    )
+  ) -> Application {
+    _Routed(handle, websocket, fn(request) { stream(request) }, routes, True)
+  }
+}
+
+class _Routed is Application {
+  let streams: fn(http.Request) -> Option(body.Stream)
+  let uploads: fn(http.Request) -> Option(
+    fn(http.Request, body.Reader) -> http.Response
+  )
+  let any_uploads: Bool
+
+  new(
+    handle: fn(http.Request) -> http.Response,
+    websocket: fn(http.Request) -> Option(upgrade.Route),
+    streams: fn(http.Request) -> Option(body.Stream),
+    uploads: fn(http.Request) -> Option(
+      fn(http.Request, body.Reader) -> http.Response
+    ),
+    any_uploads: Bool
+  ) {
+    super.new(handle, websocket)
+    self.streams = streams
+    self.uploads = uploads
+    self.any_uploads = any_uploads
+  }
+
+  has_uploads() -> Bool {
+    any_uploads
+  }
+
+  stream(request: http.Request) -> Option(body.Stream) {
+    streams(request)
+  }
+
+  upload(request: http.Request) -> Option(
+    fn(http.Request, body.Reader) -> http.Response
+  ) {
+    uploads(request)
+  }
+}
+
+/// A server that is up: the port it listens on (the real one, when the
+/// options asked for port 0) and the supervision tree holding it. Hand it to
+/// `stop` when you are done.
+class Running(port: Int, tree: supervisor.Supervisor)
+
+class _Listener(socket: socket.Socket, clients: List(Pid))
+
+class _Control {}
+
+class _Get(reply: otp.Subject(socket.Socket)) is _Control
+
+class _Admit(pid: Pid, reply: otp.Subject(Bool)) is _Control
+
+class _Pending(
+  head: Option(http1.RequestHead),
+  chunks: List(BitArray),
+  size: Int,
+  deadline: Int,
+  upgrade_bytes: BitArray,
+  extra: BitArray,
+  upload: Option(_Upload)
+)
+
+// A request whose body goes to its handler as it arrives. It starts
+// deferred: if the whole body comes in the same read as its head, the handler
+// runs in the connection's own process with no worker at all. A body still
+// arriving when the read's events run out starts a worker, which pieces are
+// then forwarded to.
+class _Upload {}
+
+class _Deferred(
+  handler: fn(http.Request, body.Reader) -> http.Response,
+  request: http.Request
+) is _Upload
+
+class _Running(
+  input: otp.Subject(Result(Option(BitArray), String)),
+  output: otp.Subject(http.Response)
+) is _Upload
+
+/// Options with everyday limits: 8 acceptors, 1024 connections at once,
+/// request bodies up to 1 MiB, and 30 seconds for each request or idle wait.
+/// The server listens on loopback; see `Options.with_address`.
+options(port: Int) -> Options {
+  Options(port, 8, 1024, 1048576, 30000)
+}
+
+/// Start serving HTTP/1.1 and HTTP/2 (h2c) with one handler for every
+/// request. The handler returns a whole response; Whiplash writes the
+/// framing fields (`content-length`, `transfer-encoding`, `connection`),
+/// applies the rules for HEAD, 204 and 304, and adds a `date`.
+///
+/// ```pooka
+/// let assert Ok(site) = whiplash.start(whiplash.options(8080), fn(_) { http.text(200, "Hello") })
+/// whiplash.stop(site)
+/// ```
+start(settings: Options, handle: fn(http.Request) -> http.Response) -> Result(
+  Running,
+  String
+) {
+  start_application(settings, Application(handle, fn(_) { None }))
+}
+
+/// Start an application: a handler plus WebSocket, streaming and upload
+/// routes.
+start_application(settings: Options, application: Application) -> Result(
+  Running,
+  String
+) {
+  _start(settings, None, application)
+}
+
+/// Serve HTTP/1.1 and HTTP/2 over TLS 1.2 or 1.3, chosen by ALPN, and
+/// HTTP/3 over QUIC on the same port number. TCP responses advertise HTTP/3
+/// with an `alt-svc` field, unless the handler sets its own.
+///
+/// ```pooka
+/// let tls = whiplash.Tls("priv/cert.pem", "priv/key.pem")
+/// let assert Ok(_) = whiplash.start_tls(whiplash.options(8443), tls, handle)
+/// ```
+start_tls(
+  settings: Options,
+  tls: Tls,
+  handle: fn(http.Request) -> http.Response
+) -> Result(Running, String) {
+  start_tls_application(settings, tls, Application(handle, fn(_) { None }))
+}
+
+/// `start_application` over TLS and HTTP/3, as `start_tls` does for a handler.
+start_tls_application(settings: Options, tls: Tls, application: Application) -> Result(
+  Running,
+  String
+) {
+  _start(settings, Some(tls), application)
+}
+
+_start(settings: Options, tls: Option(Tls), app: Application) -> Result(
+  Running,
+  String
+) {
+  let _ = match settings.port >= 0 && settings.port <= 65535 && settings.acceptors > 0 && settings.max_connections > 0 && settings.max_body >= 0 && settings.request_timeout > 0 {
+    True -> Ok(Nil)
+    False -> Error("invalid server limits or port")
+  }?
+  let name: otp.Name(_Control) = otp.name(
+    "whiplash-" + int.to_string(socket.unique())
+  )
+  // A restarted listener binds the port it was first given, even when the
+  // options asked for any free port (0): clients and Running.port keep it.
+  let bound: otp.Key(Int) = otp.key(
+    "whiplash-port-" + int.to_string(socket.unique())
+  )
+  let manager = worker.spec(
+    fn(_) {
+      let port = match #(settings.port, otp.get(bound)) {
+        #(0, Some(earlier)) -> earlier
+        _ -> settings.port
+      }
+      let listener = match tls {
+        None -> socket.listen(settings.address(), port)
+        Some(tls) -> socket.listen_tls(
+          settings.address(),
+          port,
+          tls.certificate,
+          tls.key
+        )
+      }?
+      let _ = match settings.port {
+        0 -> match socket.port(listener) {
+          Ok(actual) -> otp.put(bound, actual)
+          Error(_) -> Nil
+        }
+        _ -> Nil
+      }
+      Ok(_Listener(listener, []))
+    },
+    fn(state: _Listener, message: _Control) {
+      match message {
+        _Get(reply) -> {
+          otp.send(reply, state.socket)
+          worker.next(state)
+        }
+        _Admit(pid, reply) -> {
+          let live = list.filter(state.clients, otp.is_alive)
+          let accepted = list.length(live) < settings.max_connections
+          otp.send(reply, accepted)
+          worker.next(_Listener(state.socket, match accepted {
+            True -> [pid, ..live]
+            False -> live
+          }))
+        }
+      }
+    }
+  ).with_name(name).on_stop(fn(state, _) { socket.close(state.socket) })
+  // One for one: an acceptor that fails restarts alone; connections are
+  // temporary children and never take anything with them; a listener that
+  // fails restarts alone too, and established connections keep their own
+  // sockets. Acceptors then find the new listener (see _acceptor). Every
+  // acceptor may restart at once after a listener failure, so the intensity
+  // allows for that.
+  let tree = supervisor.start(
+    supervisor.spec(
+      supervisor.Strategy.OneForOne,
+      [supervisor.server("listener", manager)]
+    ).with_intensity(settings.acceptors * 3 + 10, 5)
+  )?
+  let started = _start_acceptors(tree, name, settings, app, tls != None)
+  // With a certificate, HTTP/3 listens on the same port over UDP.
+  let started = match #(started, tls) {
+    #(Ok(port), Some(tls)) -> {
+      let _ = _start_h3(tree, port, tls, settings, app)?
+      Ok(port)
+    }
+    _ -> started
+  }
+  match started {
+    Ok(port) -> Ok(Running(port, tree))
+    Error(error) -> {
+      supervisor.shutdown(tree)
+      Error(error)
+    }
+  }
+}
+
+_start_acceptors(
+  tree: supervisor.Supervisor,
+  name: otp.Name(_Control),
+  settings: Options,
+  app: Application,
+  secure: Bool
+) -> Result(Int, String) {
+  let control = worker.named(name)
+  let listener = match worker.call(control, _Get, 5000) {
+    Ok(value) -> Ok(value)
+    Error(problem) -> Error(otp.describe(problem))
+  }?
+  let port = socket.port(listener)?
+  let app = match secure {
+    True -> _advertised(app, "h3=\":" + int.to_string(port) + "\"; ma=86400")
+    False -> app
+  }
+  let _ = list.try_fold(list.range(0, settings.acceptors), Nil, fn(_, index) {
+    let _ = supervisor.add(
+      tree,
+      supervisor.worker("acceptor-" + int.to_string(index), fn() {
+        Ok(otp.spawn_link(fn() { _acceptor(tree, name, settings, app, 50) }))
+      })
+    )?
+    Ok(Nil)
+  })?
+  Ok(port)
+}
+
+// Over TCP with TLS, responses say HTTP/3 is on the same port (Alt-Svc, RFC
+// 7838), so browsers try it on their next requests. A handler's own Alt-Svc
+// wins. File streams keep their fast paths and are not marked.
+_advertised(app: Application, value: String) -> Application {
+  let mark = fn(headers: List(#(String, String))) {
+    match list.any(headers, fn(field: #(String, String)) {
+      string.lowercase(field.0) == "alt-svc"
+    }) {
+      True -> headers
+      False -> [#("alt-svc", value), ..headers]
+    }
+  }
+  let respond = fn(response: http.Response) {
+    http.Response(
+      response.status,
+      mark(response.headers),
+      response.body
+    )
+  }
+  _Routed(
+    fn(request) { respond(app.handle(request)) },
+    app.websocket,
+    fn(request) {
+      match app.stream(request) {
+        Some(source) -> match source.file() {
+          Some(_) -> Some(source)
+          None -> Some(
+            body.Stream(source.status, mark(source.headers), source.run)
+          )
+        }
+        None -> None
+      }
+    },
+    fn(request) {
+      match app.upload(request) {
+        Some(handler) -> Some(fn(request: http.Request, reader: body.Reader) {
+          respond(handler(request, reader))
+        })
+        None -> None
+      }
+    },
+    app.has_uploads()
+  )
+}
+
+/// Shut down the complete supervision tree, including active connections.
+stop(server: Running) -> Nil {
+  supervisor.shutdown(server.tree)
+}
+
+// Ask the listener for its socket, retrying while a restarted listener is
+// still starting. An acceptor whose socket closes returns, and its permanent
+// child spec starts it again.
+_acceptor(
+  tree: supervisor.Supervisor,
+  name: otp.Name(_Control),
+  settings: Options,
+  app: Application,
+  tries: Int
+) -> Nil {
+  match worker.call(worker.named(name), _Get, 1000) {
+    Ok(listener) -> _accept(tree, name, listener, settings, app)
+    Error(_) -> match tries {
+      0 -> Nil
+      _ -> {
+        otp.sleep(20)
+        _acceptor(tree, name, settings, app, tries - 1)
+      }
+    }
+  }
+}
+
+_accept(
+  tree: supervisor.Supervisor,
+  name: otp.Name(_Control),
+  listener: socket.Socket,
+  settings: Options,
+  app: Application
+) -> Nil {
+  match socket.accept(listener) {
+    Error("timeout") -> _accept(tree, name, listener, settings, app)
+    Error("handshake") -> _accept(tree, name, listener, settings, app)
+    Error(_) -> Nil
+    Ok(client) -> {
+      let _ = _handoff(tree, name, client, settings, app)
+      _accept(tree, name, listener, settings, app)
+    }
+  }
+}
+
+// Pause each worker until the acceptor has transferred the socket. Admission
+// is serialized by the listener server; completed pids are pruned on admission.
+// At most one not-yet-admitted worker per acceptor can be waiting here.
+_handoff(
+  tree: supervisor.Supervisor,
+  name: otp.Name(_Control),
+  client: socket.Socket,
+  settings: Options,
+  app: Application
+) -> Nil {
+  let ready: otp.Subject(#(Pid, otp.Subject(Nil))) = otp.new_subject()
+  let child = supervisor.worker(
+    "connection-" + int.to_string(socket.unique()),
+    fn() {
+      Ok(otp.spawn_link(fn() {
+        let gate: otp.Subject(Nil) = otp.new_subject()
+        otp.send(ready, #(otp.me(), gate))
+        match otp.receive(gate, 5000) {
+          Some(_) -> _first(
+            client,
+            <<>>,
+            socket.now() + settings.request_timeout,
+            settings,
+            app
+          )
+          None -> Nil
+        }
+      }))
+    }
+  ).with_restart(supervisor.Restart.Temporary).with_shutdown(1000)
+  match supervisor.add(tree, child) {
+    Error(_) -> socket.close(client)
+    Ok(pid) -> match otp.receive(ready, 5000) {
+      None -> {
+        otp.kill(pid)
+        socket.close(client)
+      }
+      Some(#(_, gate)) -> match worker.call(
+        worker.named(name),
+        fn(reply) { _Admit(pid, reply) },
+        5000
+      ) {
+        Ok(True) -> match socket.transfer(client, pid) {
+          Ok(_) -> otp.send(gate, Nil)
+          Error(_) -> {
+            otp.kill(pid)
+            socket.close(client)
+          }
+        }
+        _ -> {
+          otp.kill(pid)
+          socket.close(client)
+        }
+      }
+    }
+  }
+}
+
+// The first bytes choose the protocol: HTTP/2 with prior knowledge starts
+// with the client preface (RFC 9113 section 3.3); anything else is HTTP/1.
+_first(
+  client: socket.Socket,
+  seen: BitArray,
+  deadline: Int,
+  settings: Options,
+  app: Application
+) -> Nil {
+  let left = deadline - socket.now()
+  match left > 0 {
+    False -> socket.close(client)
+    True -> match socket.recv(client, left) {
+      Error(_) -> socket.close(client)
+      Ok(bytes) -> {
+        let data = match seen {
+          <<>> -> bytes
+          _ -> <<seen:bits, bytes:bits>>
+        }
+        match socket.negotiated(client) {
+          Some("http/1.1") -> _h1_start(client, data, deadline, settings, app)
+          Some("h2") -> match _preface(data) {
+            2 -> _h2_start(client, data, settings, app)
+            1 -> _first(client, data, deadline, settings, app)
+            _ -> socket.close(client)
+          }
+          Some(_) -> socket.close(client)
+          None -> match _preface(data) {
+            2 -> _h2_start(client, data, settings, app)
+            1 -> _first(client, data, deadline, settings, app)
+            _ -> _h1_start(client, data, deadline, settings, app)
+          }
+        }
+      }
+    }
+  }
+}
+
+// 2 for a whole preface, 1 for a proper prefix of one, 0 otherwise.
+_preface(data: BitArray) -> Int {
+  let size = bit_array.byte_size(data)
+  match data {
+    <<"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n":utf8, _:bits>> -> 2
+    _ -> match size < 24 {
+      False -> 0
+      True -> match http2.preface() {
+        <<start:bytes-size(size), _:bits>> if start == data -> 1
+        _ -> 0
+      }
+    }
+  }
+}
+
+_h1_start(
+  client: socket.Socket,
+  data: BitArray,
+  deadline: Int,
+  settings: Options,
+  app: Application
+) -> Nil {
+  let parser = http1.requests(http1.default_limits())
+  let pending = _Pending(None, [], 0, deadline, <<>>, <<>>, None)
+  match http1.feed(parser, data) {
+    Error(problem) -> {
+      // A first line without an HTTP version is not HTTP/1 at all, such as
+      // a mistaken HTTP/2 preface: close rather than answer in HTTP/1.
+      match _versioned(data) {
+        True -> _error(client, problem.status)
+        False -> Nil
+      }
+      socket.close(client)
+    }
+    Ok(#(events, parser)) -> match _events(
+      client,
+      events,
+      _Pending(
+        pending.head,
+        pending.chunks,
+        pending.size,
+        pending.deadline,
+        parser.buffer,
+        pending.extra,
+        pending.upload
+      ),
+      settings,
+      app
+    ) {
+      Error(_) -> socket.close(client)
+      Ok(pending) -> _connection(client, parser, pending, settings, app)
+    }
+  }
+}
+
+_versioned(bytes: BitArray) -> Bool {
+  match bytes {
+    <<" HTTP/":utf8, _:bits>> -> True
+    <<13, _:bits>> -> False
+    <<10, _:bits>> -> False
+    <<_, rest:bytes>> -> _versioned(rest)
+    _ -> False
+  }
+}
+
+// --- HTTP/2 -----------------------------------------------------------------------------
+
+// A request body being gathered on one stream: its fields, its chunks in
+// reverse, their size, and whether it was refused and is being drained.
+class _Gathering(
+  fields: List(hpack.Field),
+  chunks: List(BitArray),
+  size: Int,
+  refused: Bool,
+  websocket: Option(_WsInput),
+  upload: Bool,
+  known: Option(_Known)
+)
+
+// A request built once, from its HEADERS, while its body is gathered: the
+// request without its body, its method, and its upload handler if it has one.
+class _Known(
+  request: http.Request,
+  method: String,
+  upload: Option(fn(http.Request, body.Reader) -> http.Response)
+)
+
+// One input delivery at a time crosses into a WebSocket handler. The queue
+// retains at most max_body bytes, independently of the frame reader's limit.
+// What crosses into an HTTP/2 WebSocket or upload worker: the peer's bytes,
+// their end, a failure, or a frame pushed by the application.
+class _Item {}
+
+class _In(bytes: BitArray) is _Item
+
+class _Closed is _Item {}
+
+class _Failed(reason: String) is _Item
+
+class _Push(frame: BitArray) is _Item
+
+class _WsInput(
+  channel: Option(otp.Subject(_Item)),
+  front: List(BitArray),
+  back: List(BitArray),
+  size: Int,
+  busy: Int,
+  ended: Bool
+)
+
+// Jobs stay in the table until their EXIT arrives, even after a reply or
+// reset. This bounds live processes, and lets late replies be discarded safely.
+// `held` counts acknowledgements withheld from the producer until its queued
+// data drains; `reply` is where they go.
+class _Sending(
+  expected: Int,
+  written: Int,
+  reply: Option(otp.Subject(Result(Nil, String))),
+  held: Int
+)
+
+class _Job(
+  stream: Int,
+  awaiting: Bool,
+  deadline: Int,
+  sending: Option(_Sending)
+)
+
+class _H2(
+  connection: http2.Connection,
+  gathering: Dict(Int, _Gathering),
+  jobs: Dict(Pid, _Job),
+  streams: Dict(Int, Pid)
+)
+
+class _H2Message {}
+
+class _Bytes(data: BitArray) is _H2Message
+
+class _SocketClosed(reason: String) is _H2Message
+
+class _WorkerExited(pid: Pid, reason: String) is _H2Message
+
+class _WsReady(pid: Pid, stream: Int, channel: otp.Subject(_Item)) is _H2Message
+
+class _WsConsumed(pid: Pid, stream: Int, size: Int) is _H2Message
+
+// The reply grants credit: -1 for a response without a body, otherwise how
+// many chunks the producer may send before it waits for an acknowledgement.
+class _StreamOpened(
+  pid: Pid,
+  stream: Int,
+  method: String,
+  source: body.Stream,
+  reply: otp.Subject(Result(Int, String))
+) is _H2Message
+
+class _StreamChunk(
+  pid: Pid,
+  stream: Int,
+  bytes: BitArray,
+  reply: otp.Subject(Result(Nil, String))
+) is _H2Message
+
+class _StreamFinished(pid: Pid, stream: Int, result: Result(Nil, String)) is _H2Message
+
+class _Responded(pid: Pid, stream: Int, method: String, response: http.Response) is _H2Message
+
+_h2_start(
+  client: socket.Socket,
+  data: BitArray,
+  settings: Options,
+  app: Application
+) -> Nil {
+  // A worker failure is a stream failure, not a connection failure. The parent
+  // supervisor's EXIT is handled too; trapping it must not defeat shutdown.
+  let _ = otp.trap_exits(True)
+  let inbox = socket.events(client, _Bytes, _SocketClosed, _WorkerExited)
+  let #(connection, opening) = http2.server(http2.server_settings())
+  let connection = http2.manual_flow_control(connection)
+  match socket.send(client, opening, <<>>) {
+    Error(_) -> socket.close(client)
+    Ok(_) -> _h2_feed(
+      <<>>,
+      False,
+      0,
+      client,
+      _H2(connection, dict.empty(), dict.empty(), dict.empty()),
+      data,
+      inbox,
+      Some(socket.now() + settings.request_timeout),
+      settings,
+      app
+    )
+  }
+}
+
+_h2_stop(client: socket.Socket, state: _H2) -> Nil {
+  loop #(pid, _) in state.jobs.to_list() {
+    otp.kill(pid)
+  }
+  socket.close(client)
+}
+
+_h2_close(client: socket.Socket, state: _H2, code: http2.ErrorCode) -> Nil {
+  let #(goodbye, _) = http2.goaway(state.connection, code)
+  let _ = socket.send(client, goodbye, <<>>)
+  _h2_stop(client, state)
+}
+
+_h2_feed(
+  batch_out: BitArray,
+  batch_arm: Bool,
+  batch_count: Int,
+  client: socket.Socket,
+  state: _H2,
+  bytes: BitArray,
+  inbox: otp.Subject(_H2Message),
+  acknowledgement: Option(Int),
+  settings: Options,
+  app: Application
+) -> Nil {
+  match http2.receive(state.connection, bytes) {
+    Error(#(_, goodbye)) -> {
+      let _ = socket.send(client, batch_out, goodbye)
+      _h2_stop(client, state)
+    }
+    Ok(#(events, out, connection)) -> {
+      let acknowledgement = match list.contains(
+        events,
+        http2.SettingsAcknowledged()
+      ) {
+        True -> None
+        False -> acknowledgement
+      }
+      let state = _H2(connection, state.gathering, state.jobs, state.streams)
+      let #(out, state) = _h2_events(
+        events,
+        out,
+        state,
+        inbox,
+        settings,
+        app
+      )
+      _h2_continue(
+        batch_out,
+        batch_arm,
+        batch_count,
+        client,
+        state,
+        out,
+        inbox,
+        acknowledgement,
+        True,
+        settings,
+        app
+      )
+    }
+  }
+}
+
+// Timers are checked on every turn, not only after an idle receive. A busy
+// peer or a stream of worker replies cannot postpone SETTINGS or job expiry.
+_h2_write(
+  client: socket.Socket,
+  state: _H2,
+  out: BitArray,
+  inbox: otp.Subject(_H2Message),
+  acknowledgement: Option(Int),
+  arm: Bool,
+  settings: Options,
+  app: Application
+) -> Nil {
+  match acknowledgement {
+    Some(deadline) if socket.now() >= deadline -> _h2_close(
+      client,
+      state,
+      http2.ErrorCode.SettingsTimeout
+    )
+    _ -> {
+      let #(expired, state) = _h2_expire(state, state.jobs.to_list(), <<>>)
+      let #(data, connection) = http2.flush_parts(state.connection)
+      let state = _H2(connection, state.gathering, state.jobs, state.streams)
+      let sent = match bit_array.is_empty(out) && data == [] && bit_array.is_empty(
+        expired
+      ) {
+        True -> Ok(Nil)
+        False -> socket.send_parts(client, <<out:bits, expired:bits>>, data)
+      }
+      match sent {
+        Error(_) -> _h2_stop(client, state)
+        Ok(_) -> {
+          let state = _h2_release(state, state.jobs.to_list())
+          match connection.going_away && http2.is_idle(connection) {
+            True -> _h2_stop(client, state)
+            False -> match arm {
+              True -> match socket.arm(client) {
+                Error(_) -> _h2_stop(client, state)
+                Ok(_) -> _h2_wait(
+                  client,
+                  state,
+                  inbox,
+                  acknowledgement,
+                  settings,
+                  app
+                )
+              }
+              False -> _h2_wait(
+                client,
+                state,
+                inbox,
+                acknowledgement,
+                settings,
+                app
+              )
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+_h2_wait(
+  client: socket.Socket,
+  state: _H2,
+  inbox: otp.Subject(_H2Message),
+  acknowledgement: Option(Int),
+  settings: Options,
+  app: Application
+) -> Nil {
+  let now = socket.now()
+  let deadline = match acknowledgement {
+    Some(deadline) -> int.min(deadline, now + settings.request_timeout)
+    None -> now + settings.request_timeout
+  }
+  let deadline = list.fold(state.jobs.to_list(), deadline, fn(deadline, pair) {
+    let #(_, job) = pair
+    match job.awaiting {
+      True -> int.min(deadline, job.deadline)
+      False -> deadline
+    }
+  })
+  // A connection with nothing in progress hibernates after two quiet
+  // seconds, so an idle HTTP/2 connection holds little memory.
+  let quiet = acknowledgement == None && state.jobs.is_empty() && state.gathering.is_empty() && state.streams.is_empty()
+  match quiet && deadline - now > 2000 {
+    True -> match otp.receive(inbox, 2000) {
+      Some(message) -> _h2_message(
+        client,
+        state,
+        message,
+        inbox,
+        acknowledgement,
+        settings,
+        app,
+        <<>>,
+        False,
+        0
+      )
+      None -> socket.doze(deadline - now - 2000, fn(timed_out) {
+        match timed_out {
+          True -> _h2_close(client, state, http2.ErrorCode.NoError)
+          False -> _h2_wait(
+            client,
+            state,
+            inbox,
+            acknowledgement,
+            settings,
+            app
+          )
+        }
+      })
+    }
+    False -> _h2_wait_busy(
+      client,
+      state,
+      inbox,
+      acknowledgement,
+      deadline,
+      now,
+      settings,
+      app
+    )
+  }
+}
+
+_h2_wait_busy(
+  client: socket.Socket,
+  state: _H2,
+  inbox: otp.Subject(_H2Message),
+  acknowledgement: Option(Int),
+  deadline: Int,
+  now: Int,
+  settings: Options,
+  app: Application
+) -> Nil {
+  match otp.receive(inbox, int.max(0, deadline - now)) {
+    None -> match acknowledgement {
+      Some(deadline) if socket.now() >= deadline -> _h2_close(
+        client,
+        state,
+        http2.ErrorCode.SettingsTimeout
+      )
+      _ -> match list.any(state.jobs.to_list(), fn(pair) {
+        let #(_, job) = pair
+        job.awaiting && job.deadline <= socket.now()
+      }) {
+        True -> _h2_write(
+          client,
+          state,
+          <<>>,
+          inbox,
+          acknowledgement,
+          False,
+          settings,
+          app
+        )
+        False -> _h2_close(client, state, http2.ErrorCode.NoError)
+      }
+    }
+    Some(message) -> _h2_message(
+      client,
+      state,
+      message,
+      inbox,
+      acknowledgement,
+      settings,
+      app,
+      <<>>,
+      False,
+      0
+    )
+  }
+}
+
+// One message from the connection's mailbox, its output added to the batch.
+_h2_message(
+  client: socket.Socket,
+  state: _H2,
+  message: _H2Message,
+  inbox: otp.Subject(_H2Message),
+  acknowledgement: Option(Int),
+  settings: Options,
+  app: Application,
+  batch_out: BitArray,
+  batch_arm: Bool,
+  batch_count: Int
+) -> Nil {
+  match message {
+    _Bytes(bytes) -> match acknowledgement {
+      Some(deadline) if socket.now() >= deadline -> _h2_close(
+        client,
+        state,
+        http2.ErrorCode.SettingsTimeout
+      )
+      _ -> _h2_feed(
+        batch_out,
+        batch_arm,
+        batch_count,
+        client,
+        state,
+        bytes,
+        inbox,
+        acknowledgement,
+        settings,
+        app
+      )
+    }
+    _SocketClosed(_) -> _h2_stop(client, state)
+    _WsReady(pid, stream, channel) -> {
+      let state = _ws_ready(state, pid, stream, channel)
+      _h2_continue(
+        batch_out,
+        batch_arm,
+        batch_count,
+        client,
+        state,
+        <<>>,
+        inbox,
+        acknowledgement,
+        False,
+        settings,
+        app
+      )
+    }
+    _WsConsumed(pid, stream, size) -> {
+      let #(out, state) = _ws_consumed(state, pid, stream, size)
+      _h2_continue(
+        batch_out,
+        batch_arm,
+        batch_count,
+        client,
+        state,
+        out,
+        inbox,
+        acknowledgement,
+        False,
+        settings,
+        app
+      )
+    }
+    _StreamOpened(pid, stream, method, source, reply) -> {
+      let #(out, state) = _h2_open_stream(
+        state,
+        pid,
+        stream,
+        method,
+        source,
+        reply,
+        settings.request_timeout
+      )
+      _h2_continue(
+        batch_out,
+        batch_arm,
+        batch_count,
+        client,
+        state,
+        out,
+        inbox,
+        acknowledgement,
+        False,
+        settings,
+        app
+      )
+    }
+    _StreamChunk(pid, stream, bytes, reply) -> {
+      let state = _h2_stream_chunk(
+        state,
+        pid,
+        stream,
+        bytes,
+        reply,
+        settings.request_timeout
+      )
+      _h2_continue(
+        batch_out,
+        batch_arm,
+        batch_count,
+        client,
+        state,
+        <<>>,
+        inbox,
+        acknowledgement,
+        False,
+        settings,
+        app
+      )
+    }
+    _StreamFinished(pid, stream, result) -> {
+      let #(out, state) = _h2_finish_stream(state, pid, stream, result)
+      _h2_continue(
+        batch_out,
+        batch_arm,
+        batch_count,
+        client,
+        state,
+        out,
+        inbox,
+        acknowledgement,
+        False,
+        settings,
+        app
+      )
+    }
+    _Responded(pid, stream, method, response) -> {
+      let #(out, state) = match state.jobs.get(pid) {
+        Some(job) if job.awaiting && job.stream == stream && job.deadline > socket.now() -> {
+          let #(out, connection) = _h2_answer(
+            state.connection,
+            stream,
+            method,
+            response
+          )
+          let #(out, connection) = match state.gathering.get(stream) {
+            Some(found) if found.websocket != None -> match #(
+              found.upload,
+              found.websocket
+            ) {
+              // An upload answered before its body ended: the rest is not
+              // needed (RFC 9113 section 8.1).
+              #(True, Some(input)) if input.ended -> #(out, connection)
+              #(True, _) -> {
+                let #(reset, connection) = http2.reset(
+                  connection,
+                  stream,
+                  http2.ErrorCode.NoError
+                )
+                #(<<out:bits, reset:bits>>, connection)
+              }
+              _ -> {
+                let #(reset, connection) = http2.reset(
+                  connection,
+                  stream,
+                  http2.ErrorCode.Cancel
+                )
+                #(<<out:bits, reset:bits>>, connection)
+              }
+            }
+            _ -> #(out, connection)
+          }
+          #(
+            out,
+            _H2(
+              connection,
+              state.gathering.delete(stream),
+              state.jobs.insert(pid, _Job(stream, False, job.deadline, None)),
+              state.streams.delete(stream)
+            )
+          )
+        }
+        _ -> #(<<>>, state)
+      }
+      _h2_continue(
+        batch_out,
+        batch_arm,
+        batch_count,
+        client,
+        state,
+        out,
+        inbox,
+        acknowledgement,
+        False,
+        settings,
+        app
+      )
+    }
+    _WorkerExited(pid, _) -> match state.jobs.get(pid) {
+      // Only our worker pids belong here. Any other linked exit is the
+      // supervisor going away: close the socket and cancel all children.
+      None -> _h2_stop(client, state)
+      Some(job) -> {
+        let #(out, connection) = match job.awaiting {
+          True -> http2.reset(
+            state.connection,
+            job.stream,
+            http2.ErrorCode.InternalError
+          )
+          False -> #(<<>>, state.connection)
+        }
+        let state = _H2(
+          connection,
+          state.gathering.delete(job.stream),
+          state.jobs.delete(pid),
+          state.streams.delete(job.stream)
+        )
+        _h2_continue(
+          batch_out,
+          batch_arm,
+          batch_count,
+          client,
+          state,
+          out,
+          inbox,
+          acknowledgement,
+          False,
+          settings,
+          app
+        )
+      }
+    }
+  }
+}
+
+_h2_continue(
+  batch_out: BitArray,
+  batch_arm: Bool,
+  batch_count: Int,
+  client: socket.Socket,
+  state: _H2,
+  out: BitArray,
+  inbox: otp.Subject(_H2Message),
+  acknowledgement: Option(Int),
+  arm: Bool,
+  settings: Options,
+  app: Application
+) -> Nil {
+  _h2_drain(
+    client,
+    state,
+    <<batch_out:bits, out:bits>>,
+    inbox,
+    acknowledgement,
+    batch_arm || arm,
+    settings,
+    app,
+    batch_count + 1
+  )
+}
+
+// Take whatever is already waiting in the mailbox before writing, so ten
+// streams' responses leave in one send rather than ten. The batch is bounded
+// in messages and bytes; the socket write then checks every timer as before.
+_h2_drain(
+  client: socket.Socket,
+  state: _H2,
+  out: BitArray,
+  inbox: otp.Subject(_H2Message),
+  acknowledgement: Option(Int),
+  arm: Bool,
+  settings: Options,
+  app: Application,
+  count: Int
+) -> Nil {
+  match count < 32 && bit_array.byte_size(out) < 65536 {
+    False -> _h2_write(
+      client,
+      state,
+      out,
+      inbox,
+      acknowledgement,
+      arm,
+      settings,
+      app
+    )
+    True -> match otp.receive(inbox, 0) {
+      None -> _h2_write(
+        client,
+        state,
+        out,
+        inbox,
+        acknowledgement,
+        arm,
+        settings,
+        app
+      )
+      Some(message) -> _h2_message(
+        client,
+        state,
+        message,
+        inbox,
+        acknowledgement,
+        settings,
+        app,
+        out,
+        arm,
+        count
+      )
+    }
+  }
+}
+
+_h2_expire(state: _H2, jobs: List(#(Pid, _Job)), out: BitArray) -> #(
+  BitArray,
+  _H2
+) {
+  match jobs {
+    [] -> #(out, state)
+    [#(pid, job), ..rest] -> match job.awaiting && job.deadline <= socket.now() {
+      False -> _h2_expire(state, rest, out)
+      True -> {
+        otp.kill(pid)
+        let #(bytes, connection) = http2.reset(
+          state.connection,
+          job.stream,
+          http2.ErrorCode.Cancel
+        )
+        let state = _H2(
+          connection,
+          state.gathering,
+          state.jobs.insert(pid, _Job(job.stream, False, job.deadline, None)),
+          state.streams.delete(job.stream)
+        )
+        _h2_expire(state, rest, <<out:bits, bytes:bits>>)
+      }
+    }
+  }
+}
+
+_h2_dispatch(
+  state: _H2,
+  stream: Int,
+  fields: List(hpack.Field),
+  body: BitArray,
+  known: Option(_Known),
+  inbox: otp.Subject(_H2Message),
+  settings: Options,
+  app: Application
+) -> #(BitArray, _H2) {
+  match state.jobs.size() >= state.connection.local.max_concurrent_streams {
+    True -> {
+      let #(out, connection) = http2.reset(
+        state.connection,
+        stream,
+        http2.ErrorCode.RefusedStream
+      )
+      #(
+        out,
+        _H2(
+          connection,
+          state.gathering.delete(stream),
+          state.jobs,
+          state.streams
+        )
+      )
+    }
+    False -> {
+      // The request was built from its HEADERS if its body was gathered.
+      let #(request, method, upload) = match known {
+        Some(found) -> #(
+          found.request.with_body(body),
+          found.method,
+          found.upload
+        )
+        None -> {
+          let #(request, method) = _h2_request(fields, body)
+          let upload = match app.has_uploads() {
+            True -> app.upload(request)
+            False -> None
+          }
+          #(request, method, upload)
+        }
+      }
+      let pid = otp.spawn_link(fn() {
+        match app.stream(request) {
+          // An upload route whose small body was gathered whole (see
+          // _h2_small_body) reads it from its own mailbox.
+          None -> otp.send(
+            inbox,
+            _Responded(otp.me(), stream, method, match upload {
+              Some(handler) -> _h1_upload_inline(
+                handler,
+                request.with_body(<<>>),
+                [request.body]
+              )
+              None -> app.handle(request)
+            })
+          )
+          Some(source) -> _h2_stream_worker(
+            inbox,
+            stream,
+            method,
+            source,
+            settings.request_timeout
+          )
+        }
+      })
+      #(
+        <<>>,
+        _H2(
+          state.connection,
+          state.gathering.delete(stream),
+          state.jobs.insert(
+            pid,
+            _Job(stream, True, socket.now() + settings.request_timeout, None)
+          ),
+          state.streams.insert(stream, pid)
+        )
+      )
+    }
+  }
+}
+
+_h2_cancel(state: _H2, stream: Int) -> _H2 {
+  match state.streams.get(stream) {
+    None -> _H2(
+      state.connection,
+      state.gathering.delete(stream),
+      state.jobs,
+      state.streams
+    )
+    Some(pid) -> {
+      otp.kill(pid)
+      let jobs = match state.jobs.get(pid) {
+        Some(job) -> state.jobs.insert(
+          pid,
+          _Job(stream, False, job.deadline, None)
+        )
+        None -> state.jobs
+      }
+      _H2(
+        state.connection,
+        state.gathering.delete(stream),
+        jobs,
+        state.streams.delete(stream)
+      )
+    }
+  }
+}
+
+_h2_events(
+  events: List(http2.Event),
+  out: BitArray,
+  state: _H2,
+  inbox: otp.Subject(_H2Message),
+  settings: Options,
+  app: Application
+) -> #(BitArray, _H2) {
+  match events {
+    [] -> #(out, state)
+    [event, ..rest] -> {
+      let #(bytes, state) = match event {
+        http2.Request(stream, fields, end) -> match _is_websocket(fields) {
+          True -> _h2_websocket(
+            state,
+            stream,
+            fields,
+            end,
+            inbox,
+            settings,
+            app
+          )
+          False if _is_connect(fields) -> {
+            // A plain CONNECT asks for a tunnel this origin does not open.
+            let #(bytes, connection) = http2.respond_with_body(
+              state.connection,
+              stream,
+              501,
+              [
+                hpack.Field("date", socket.date(), False),
+                hpack.Field("content-length", "0", False)
+              ],
+              <<>>,
+              False
+            )
+            let #(reset, connection) = match end {
+              True -> #(<<>>, connection)
+              False -> http2.reset(connection, stream, http2.ErrorCode.NoError)
+            }
+            #(
+              <<bytes:bits, reset:bits>>,
+              _H2(connection, state.gathering, state.jobs, state.streams)
+            )
+          }
+          False -> match end {
+            True -> _h2_dispatch(
+              state,
+              stream,
+              fields,
+              <<>>,
+              None,
+              inbox,
+              settings,
+              app
+            )
+            // An upload with a declared length of at most 64 KiB is gathered
+            // like any request and given to its handler whole; others are
+            // read as they arrive.
+            False -> {
+              let known = _h2_known(fields, app)
+              match known.upload {
+                Some(handler) if !_h2_small_body(fields) -> _h2_upload(
+                  state,
+                  stream,
+                  fields,
+                  handler,
+                  inbox,
+                  settings
+                )
+                _ -> #(
+                  <<>>,
+                  _H2(
+                    state.connection,
+                    state.gathering.insert(
+                      stream,
+                      _Gathering(fields, [], 0, False, None, False, Some(known))
+                    ),
+                    state.jobs,
+                    state.streams
+                  )
+                )
+              }
+            }
+          }
+        }
+        http2.Body(stream, data, end) -> {
+          let #(credit, state) = match state.gathering.get(stream) {
+            Some(found) if found.websocket != None -> #(<<>>, state)
+            _ -> _h2_consumed(state, stream, bit_array.byte_size(data))
+          }
+          let #(bytes, state) = match state.gathering.get(stream) {
+            None -> #(<<>>, state)
+            Some(found) -> match found.websocket {
+              Some(_) -> _ws_push(state, stream, data, end, settings)
+              None -> {
+                let size = found.size + bit_array.byte_size(data)
+                match #(
+                  found.refused || size > settings.max_body,
+                  found.refused,
+                  end
+                ) {
+                  #(True, False, _) -> {
+                    let #(bytes, connection) = http2.respond_with_body(
+                      state.connection,
+                      stream,
+                      413,
+                      [hpack.Field("content-length", "0", False)],
+                      <<>>,
+                      False
+                    )
+                    let gathering = match end {
+                      True -> state.gathering.delete(stream)
+                      False -> state.gathering.insert(
+                        stream,
+                        _Gathering(
+                          found.fields,
+                          [],
+                          size,
+                          True,
+                          None,
+                          False,
+                          None
+                        )
+                      )
+                    }
+                    #(
+                      bytes,
+                      _H2(connection, gathering, state.jobs, state.streams)
+                    )
+                  }
+                  #(True, True, True) -> #(
+                    <<>>,
+                    _H2(
+                      state.connection,
+                      state.gathering.delete(stream),
+                      state.jobs,
+                      state.streams
+                    )
+                  )
+                  #(True, True, False) -> #(<<>>, state)
+                  #(False, _, True) -> _h2_dispatch(
+                    state,
+                    stream,
+                    found.fields,
+                    _whole([data, ..found.chunks]),
+                    found.known,
+                    inbox,
+                    settings,
+                    app
+                  )
+                  #(False, _, False) -> #(
+                    <<>>,
+                    _H2(
+                      state.connection,
+                      state.gathering.insert(
+                        stream,
+                        _Gathering(
+                          found.fields,
+                          [data, ..found.chunks],
+                          size,
+                          False,
+                          None,
+                          False,
+                          found.known
+                        )
+                      ),
+                      state.jobs,
+                      state.streams
+                    )
+                  )
+                }
+              }
+            }
+          }
+          #(<<credit:bits, bytes:bits>>, state)
+        }
+        http2.RequestTrailers(stream, _) -> match state.gathering.get(stream) {
+          Some(found) if found.upload -> _ws_push(
+            state,
+            stream,
+            <<>>,
+            True,
+            settings
+          )
+          Some(found) if found.websocket != None -> _ws_abort(
+            state,
+            stream,
+            http2.ErrorCode.ProtocolError
+          )
+          Some(found) if !found.refused -> _h2_dispatch(
+            state,
+            stream,
+            found.fields,
+            bit_array.concat(list.reverse(found.chunks)),
+            found.known,
+            inbox,
+            settings,
+            app
+          )
+          _ -> #(
+            <<>>,
+            _H2(
+              state.connection,
+              state.gathering.delete(stream),
+              state.jobs,
+              state.streams
+            )
+          )
+        }
+        http2.StreamReset(stream, _) -> #(<<>>, _h2_cancel(state, stream))
+        _ -> #(<<>>, state)
+      }
+      _h2_events(rest, <<out:bits, bytes:bits>>, state, inbox, settings, app)
+    }
+  }
+}
+
+// Only the connection encodes responses: HPACK and flow-control state never
+// leave their owner, even though application handlers run concurrently.
+_h2_answer(
+  connection: http2.Connection,
+  stream: Int,
+  method: String,
+  response: http.Response
+) -> #(BitArray, http2.Connection) {
+  let bodyless = response.status == 204 || response.status == 304
+  match _h2_fields(_dated(response.headers), []) {
+    Error(_) -> http2.respond_with_body(
+      connection,
+      stream,
+      500,
+      [hpack.Field("content-length", "0", False)],
+      <<>>,
+      False
+    )
+    Ok(headers) -> {
+      let headers = match bodyless {
+        True -> headers
+        False -> [
+          hpack.Field(
+            "content-length",
+            int.to_string(bit_array.byte_size(response.body)),
+            False
+          ),
+          ..headers
+        ]
+      }
+      match response.status >= 200 && response.status <= 599 {
+        False -> http2.respond_with_body(
+          connection,
+          stream,
+          500,
+          [hpack.Field("content-length", "0", False)],
+          <<>>,
+          False
+        )
+        // The body is queued: the connection's next write sends it after
+        // these HEADERS, as slices of the handler's binary.
+        True -> http2.respond_queued(
+          connection,
+          stream,
+          response.status,
+          headers,
+          response.body,
+          !bodyless && method != "HEAD" && !bit_array.is_empty(response.body)
+        )
+      }
+    }
+  }
+}
+
+// The pseudo-header fields become the request line; cookies split across
+// fields are joined again (RFC 9113 section 8.2.3).
+_h2_request(fields: List(hpack.Field), body: BitArray) -> #(
+  http.Request,
+  String
+) {
+  let #(method, scheme, authority, target, headers, cookies) = _h2_pseudo(
+    fields,
+    "GET",
+    "http",
+    "",
+    "/",
+    [],
+    []
+  )
+  let headers = match cookies {
+    [] -> headers
+    _ -> list.append(headers, #("cookie", string.join(cookies, "; ")))
+  }
+  let authority = match authority {
+    "" -> match list.key_find(headers, "host") {
+      Some(host) -> host
+      None -> "localhost"
+    }
+    found -> found
+  }
+  let #(path, query) = _path_query(target)
+  let #(host, port) = _authority(authority, scheme)
+  #(
+    http.Request(
+      _method(method),
+      scheme,
+      host,
+      port,
+      path,
+      query,
+      headers,
+      body
+    ),
+    method
+  )
+}
+
+_h2_pseudo(
+  fields: List(hpack.Field),
+  method: String,
+  scheme: String,
+  authority: String,
+  target: String,
+  headers: List(#(String, String)),
+  cookies: List(String)
+) -> #(String, String, String, String, List(#(String, String)), List(String)) {
+  match fields {
+    [] -> #(
+      method,
+      scheme,
+      authority,
+      target,
+      list.reverse(headers),
+      list.reverse(cookies)
+    )
+    [hpack.Field(name, value, _), ..rest] -> match name {
+      ":method" -> _h2_pseudo(
+        rest,
+        value,
+        scheme,
+        authority,
+        target,
+        headers,
+        cookies
+      )
+      ":scheme" -> _h2_pseudo(
+        rest,
+        method,
+        value,
+        authority,
+        target,
+        headers,
+        cookies
+      )
+      ":authority" -> _h2_pseudo(
+        rest,
+        method,
+        scheme,
+        value,
+        target,
+        headers,
+        cookies
+      )
+      ":path" -> _h2_pseudo(
+        rest,
+        method,
+        scheme,
+        authority,
+        value,
+        headers,
+        cookies
+      )
+      ":protocol" -> _h2_pseudo(
+        rest,
+        method,
+        scheme,
+        authority,
+        target,
+        headers,
+        cookies
+      )
+      "cookie" -> _h2_pseudo(
+        rest,
+        method,
+        scheme,
+        authority,
+        target,
+        headers,
+        [value, ..cookies]
+      )
+      _ -> _h2_pseudo(
+        rest,
+        method,
+        scheme,
+        authority,
+        target,
+        [#(name, value), ..headers],
+        cookies
+      )
+    }
+  }
+}
+
+// HTTP/2 field names are lowercase; connection-specific fields do not exist
+// (RFC 9113 section 8.2.2), and the server owns content-length. Values must
+// not hold a line break or NUL.
+_h2_fields(headers: List(#(String, String)), acc: List(hpack.Field)) -> Result(
+  List(hpack.Field),
+  Nil
+) {
+  match headers {
+    [] -> Ok(list.reverse(acc))
+    [#(name, value), ..rest] -> {
+      let name = _lower(name)
+      match name {
+        "connection" -> _h2_fields(rest, acc)
+        "keep-alive" -> _h2_fields(rest, acc)
+        "proxy-connection" -> _h2_fields(rest, acc)
+        "transfer-encoding" -> _h2_fields(rest, acc)
+        "upgrade" -> _h2_fields(rest, acc)
+        "content-length" -> _h2_fields(rest, acc)
+        _ -> match name != "" && _h2_value(<<value:utf8>>) && _h2_value(
+          <<name:utf8>>
+        ) {
+          True -> _h2_fields(rest, [hpack.Field(name, value, False), ..acc])
+          False -> Error(Nil)
+        }
+      }
+    }
+  }
+}
+
+_h2_value(bytes: BitArray) -> Bool {
+  _Text.field_safe(bytes)
+}
+
+_connection(
+  client: socket.Socket,
+  parser: http1.Parser,
+  pending: _Pending,
+  settings: Options,
+  app: Application
+) -> Nil {
+  let left = pending.deadline - socket.now()
+  match left > 0 {
+    False -> {
+      _error(client, 408)
+      socket.close(client)
+    }
+    // Between requests, a quiet connection hibernates after two seconds.
+    True -> match pending.extra {
+      <<>> -> match pending.head == None && pending.upload == None {
+        True -> socket.idle(client, 2000, left, fn(incoming) {
+          _connection_read(client, parser, pending, settings, app, incoming)
+        })
+        False -> _connection_read(
+          client,
+          parser,
+          pending,
+          settings,
+          app,
+          socket.recv(client, left)
+        )
+      }
+      extra -> _connection_read(
+        client,
+        parser,
+        _Pending(
+          pending.head,
+          pending.chunks,
+          pending.size,
+          pending.deadline,
+          pending.upgrade_bytes,
+          <<>>,
+          pending.upload
+        ),
+        settings,
+        app,
+        Ok(extra)
+      )
+    }
+  }
+}
+
+_connection_read(
+  client: socket.Socket,
+  parser: http1.Parser,
+  pending: _Pending,
+  settings: Options,
+  app: Application,
+  incoming: Result(BitArray, String)
+) -> Nil {
+  {
+    {
+      match incoming {
+        Error("timeout") -> {
+          _error(client, 408)
+          socket.close(client)
+        }
+        Error(_) -> socket.close(client)
+        Ok(bytes) -> match http1.feed(parser, bytes) {
+          Error(problem) -> {
+            _error(client, problem.status)
+            socket.close(client)
+          }
+          Ok(#(events, parser)) -> match _events(
+            client,
+            events,
+            _Pending(
+              pending.head,
+              pending.chunks,
+              pending.size,
+              pending.deadline,
+              parser.buffer,
+              pending.extra,
+              pending.upload
+            ),
+            settings,
+            app
+          ) {
+            Error(_) -> socket.close(client)
+            Ok(pending) -> _connection(client, parser, pending, settings, app)
+          }
+        }
+      }
+    }
+  }
+}
+
+_events(
+  client: socket.Socket,
+  events: List(http1.Event),
+  pending: _Pending,
+  settings: Options,
+  app: Application
+) -> Result(_Pending, String) {
+  match events {
+    // A body still arriving goes to a worker that reads it as it arrives,
+    // unless its declared length is at most 64 KiB: then it is gathered here
+    // and the handler runs inline when it ends, as if it had come with its
+    // head. A chunked body is never held back.
+    [] -> match pending.upload {
+      Some(_Deferred(handler, request)) if !_small_body(pending.head) -> {
+        let running = _h1_start_upload(
+          handler,
+          request,
+          list.reverse(pending.chunks),
+          settings.request_timeout
+        )?
+        Ok(
+          _Pending(
+            pending.head,
+            [],
+            pending.size,
+            pending.deadline,
+            pending.upgrade_bytes,
+            pending.extra,
+            Some(running)
+          )
+        )
+      }
+      _ -> Ok(pending)
+    }
+    [event, ..rest] -> match event {
+      http1.RequestHead(
+        method,
+        target,
+        version,
+        headers,
+        length,
+        chunked,
+        keep,
+        expects
+      ) -> {
+        let head = http1.RequestHead(
+          method,
+          target,
+          version,
+          headers,
+          length,
+          chunked,
+          keep,
+          expects
+        )
+        let large = match length {
+          Some(n) -> n > settings.max_body
+          None -> False
+        }
+        match large {
+          True -> {
+            _error(client, 413)
+            Error("body limit")
+          }
+          False -> {
+            let _ = match expects {
+              True -> socket.send(
+                client,
+                <<"HTTP/1.1 100 Continue\r\n\r\n":utf8>>,
+                <<>>
+              )
+              False -> Ok(Nil)
+            }?
+            // Only a request with a body can be an upload; others are not
+            // examined before they end.
+            let has_body = head.chunked || match length {
+              Some(n) -> n > 0
+              None -> False
+            }
+            let upload = match app.has_uploads() && has_body {
+              False -> Ok(None)
+              True -> _h1_upload(client, head, app, settings.request_timeout)
+            }?
+            _events(
+              client,
+              rest,
+              _Pending(
+                Some(head),
+                [],
+                0,
+                pending.deadline,
+                pending.upgrade_bytes,
+                pending.extra,
+                upload
+              ),
+              settings,
+              app
+            )
+          }
+        }
+      }
+      http1.BodyChunk(bytes) -> {
+        let size = pending.size + bit_array.byte_size(bytes)
+        match size > settings.max_body {
+          True -> {
+            _error(client, 413)
+            Error("body limit")
+          }
+          False -> {
+            // An upload's pieces go straight to its handler.
+            let chunks = match pending.upload {
+              Some(_Running(input, _)) -> {
+                otp.send(input, Ok(Some(bytes)))
+                []
+              }
+              _ -> [bytes, ..pending.chunks]
+            }
+            _events(
+              client,
+              rest,
+              _Pending(
+                pending.head,
+                chunks,
+                size,
+                pending.deadline,
+                pending.upgrade_bytes,
+                pending.extra,
+                pending.upload
+              ),
+              settings,
+              app
+            )
+          }
+        }
+      }
+      http1.Trailers(_) -> _events(client, rest, pending, settings, app)
+      http1.MessageEnd if pending.upload != None -> {
+        let assert Some(upload) = pending.upload
+        let head = match pending.head {
+          Some(head) -> Ok(head)
+          None -> Error("message ended without its head")
+        }?
+        let response = match upload {
+          _Deferred(handler, request) -> Ok(
+            _h1_upload_inline(handler, request, list.reverse(pending.chunks))
+          )
+          _Running(input, output) -> {
+            otp.send(input, Ok(None))
+            match otp.receive(output, settings.request_timeout) {
+              Some(response) -> Ok(response)
+              None -> {
+                _error(client, 503)
+                Error("upload handler timed out")
+              }
+            }
+          }
+        }?
+        let _ = _respond(client, head, response)?
+        match head.keep_alive {
+          False -> Error("connection complete")
+          True -> _events(
+            client,
+            rest,
+            _Pending(
+              None,
+              [],
+              0,
+              socket.now() + settings.request_timeout,
+              pending.upgrade_bytes,
+              pending.extra,
+              None
+            ),
+            settings,
+            app
+          )
+        }
+      }
+      // This server is an origin, not a proxy: it opens no tunnels. A plain
+      // CONNECT is answered 501 without reaching the application, and the
+      // connection closes, since the client may already be sending tunnel
+      // bytes (RFC 9110 sections 9.3.6 and 15.6.2).
+      http1.MessageEnd if _connect_head(pending.head) -> {
+        let _ = socket.send(
+          client,
+          http1.response_head(
+            http1.Version.Http11,
+            501,
+            [
+              #("date", socket.date()),
+              #("content-length", "0"),
+              #("connection", "close")
+            ]
+          ),
+          <<>>
+        )
+        Error("CONNECT is not supported")
+      }
+      http1.MessageEnd -> {
+        let head = match pending.head {
+          Some(head) -> Ok(head)
+          None -> Error("message ended without its head")
+        }?
+        let request = _request(
+          head,
+          _whole(pending.chunks),
+          match socket.negotiated(client) {
+            None -> "http"
+            Some(_) -> "https"
+          }
+        )?
+        // The parser lowercases field names: a plain lookup will do.
+        match list.key_find(head.headers, "upgrade") {
+          Some(_) -> {
+            match app.websocket(request) {
+              Some(route) if head.version == http1.Version.Http11 && request.body == <<>> && !head.chunked -> upgrade.serve(
+                client,
+                head.method,
+                head.headers,
+                pending.upgrade_bytes,
+                route,
+                settings.max_body,
+                settings.request_timeout
+              )
+              Some(_) -> _error(client, 400)
+              None -> _error(client, 426)
+            }
+            Error("upgrade connection complete")
+          }
+          None -> {
+            let #(extra, close) = match app.stream(request) {
+              None -> {
+                let _ = _respond(client, head, app.handle(request))?
+                Ok(#(<<>>, !head.keep_alive))
+              }
+              Some(source) -> _h1_stream(
+                client,
+                head,
+                source,
+                settings.request_timeout
+              )
+            }?
+            match close {
+              True -> Error("connection complete")
+              False -> _events(
+                client,
+                rest,
+                _Pending(
+                  None,
+                  [],
+                  0,
+                  socket.now() + settings.request_timeout,
+                  pending.upgrade_bytes,
+                  <<pending.extra:bits, extra:bits>>,
+                  None
+                ),
+                settings,
+                app
+              )
+            }
+          }
+        }
+      }
+      _ -> Error("unexpected HTTP event")
+    }
+  }
+}
+
+// Start an upload route's handler as soon as the head is read. The handler
+// runs in a linked worker reading pieces from its own inbox; a crash takes
+// the connection with it, as a handler crash does.
+_h1_upload(
+  client: socket.Socket,
+  head: http1.RequestHead,
+  app: Application,
+  timeout: Int
+) -> Result(Option(_Upload), String) {
+  let scheme = match socket.negotiated(client) {
+    None -> "http"
+    Some(_) -> "https"
+  }
+  let request = _request(head, <<>>, scheme)?
+  match app.upload(request) {
+    None -> Ok(None)
+    Some(handler) -> Ok(Some(_Deferred(handler, request)))
+  }
+}
+
+// The whole body is here: the pieces wait in this process's own mailbox and
+// the handler reads them from there, in this process.
+_small_body(head: Option(http1.RequestHead)) -> Bool {
+  match head {
+    Some(found) -> match found.content_length {
+      Some(length) -> !found.chunked && length <= 65536
+      None -> False
+    }
+    None -> False
+  }
+}
+
+_h1_upload_inline(
+  handler: fn(http.Request, body.Reader) -> http.Response,
+  request: http.Request,
+  pieces: List(BitArray)
+) -> http.Response {
+  let own: otp.Subject(Result(Option(BitArray), String)) = otp.new_subject()
+  loop piece in pieces {
+    otp.send(own, Ok(Some(piece)))
+  }
+  otp.send(own, Ok(None))
+  handler(request, body.Reader(fn(wait) {
+    match otp.receive(own, wait) {
+      Some(piece) -> piece
+      None -> Error("request body timed out")
+    }
+  }))
+}
+
+// The body is still arriving: the handler runs in a linked worker reading
+// pieces from its own inbox, starting with those already received. A crash
+// takes the connection with it, as a handler crash does.
+_h1_start_upload(
+  handler: fn(http.Request, body.Reader) -> http.Response,
+  request: http.Request,
+  pieces: List(BitArray),
+  timeout: Int
+) -> Result(_Upload, String) {
+  let ready: otp.Subject(otp.Subject(Result(Option(BitArray), String))) = otp.new_subject()
+  let output: otp.Subject(http.Response) = otp.new_subject()
+  let _ = otp.spawn_link(fn() {
+    let input: otp.Subject(Result(Option(BitArray), String)) = otp.new_subject()
+    otp.send(ready, input)
+    let reader = body.Reader(fn(wait) {
+      match otp.receive(input, wait) {
+        Some(piece) -> piece
+        None -> Error("request body timed out")
+      }
+    })
+    otp.send(output, handler(request, reader))
+  })
+  match otp.receive(ready, timeout) {
+    Some(input) -> {
+      loop piece in pieces {
+        otp.send(input, Ok(Some(piece)))
+      }
+      Ok(_Running(input, output))
+    }
+    None -> Error("upload handler did not start")
+  }
+}
+
+_request(head: http1.RequestHead, body: BitArray, scheme: String) -> Result(
+  http.Request,
+  String
+) {
+  let host = match list.find(head.headers, fn(field) { field.0 == "host" }) {
+    Some(field) -> field.1
+    None -> "localhost"
+  }
+  match string.starts_with(head.target, "/") {
+    True -> _origin(head, host, body, scheme)
+    False -> _absolute(head, host, body, scheme)
+  }
+}
+
+// Origin-form, nearly every request: split the path from the query and the
+// already-validated Host from its port, without building a URI to parse.
+_origin(head: http1.RequestHead, host: String, body: BitArray, scheme: String) -> Result(
+  http.Request,
+  String
+) {
+  let _ = match _path_octets(<<head.target:utf8>>) {
+    True -> Ok(Nil)
+    False -> Error("invalid request target")
+  }?
+  let #(path, query) = _path_query(head.target)
+  let #(name, port) = _authority(host, scheme)
+  Ok(
+    http.Request(
+      _method(head.method),
+      scheme,
+      name,
+      port,
+      path,
+      query,
+      head.headers,
+      body
+    )
+  )
+}
+
+// RFC 3986 path and query octets: unreserved, sub-delims, ":", "@", "/",
+// "?" and complete percent escapes. The parser already refused controls,
+// spaces and "#".
+_path_octets(bytes: BitArray) -> Bool {
+  match bytes {
+    <<37, a, b, rest:bytes>> -> match _hex(a) && _hex(b) {
+      True -> _path_octets(rest)
+      False -> False
+    }
+    <<c, rest:bytes>> -> match c {
+      34 -> False
+      37 -> False
+      60 -> False
+      62 -> False
+      91 -> False
+      92 -> False
+      93 -> False
+      94 -> False
+      96 -> False
+      123 -> False
+      124 -> False
+      125 -> False
+      _ -> _path_octets(rest)
+    }
+    _ -> True
+  }
+}
+
+_hex(c: Int) -> Bool {
+  (
+    c >= 48 && c <= 57
+  ) || (c >= 65 && c <= 70) || (c >= 97 && c <= 102)
+}
+
+// The parser has checked the Host syntax, so one colon outside brackets can
+// only start the port. The default port is reported as None.
+// The path and query of an origin-form target: everything after the first
+// "?" is the query.
+_path_query(target: String) -> #(String, Option(String)) {
+  let bytes = <<target:utf8>>
+  match _octet_at(bytes, 63, 0) {
+    -1 -> #(target, None)
+    at -> {
+      let assert <<path:bytes-size(at), _, query:bytes>> = bytes
+      #(_Text.piece(path), Some(_Text.piece(query)))
+    }
+  }
+}
+
+// The offset of the first `octet`, or -1.
+_octet_at(bytes: BitArray, octet: Int, at: Int) -> Int {
+  match _Text.octet_at(bytes, octet) {
+    -1 -> -1
+    found -> found + at
+  }
+}
+
+// Cuts at ASCII octets of strings already known to be valid.
+external _Text from erlang "whiplash_text" {
+  piece(bytes: BitArray) -> String
+
+  octet_at(bytes: BitArray, octet: Int) -> Int
+
+  field_safe(bytes: BitArray) -> Bool
+}
+
+_authority(host: String, scheme: String) -> #(String, Option(Int)) {
+  let #(name, digits) = match string.starts_with(host, "[") {
+    True -> match string.split(host, "]:") {
+      [name, digits] -> #(name + "]", Some(digits))
+      _ -> #(host, None)
+    }
+    // A name and port: exactly one colon.
+    False -> {
+      let bytes = <<host:utf8>>
+      match _octet_at(bytes, 58, 0) {
+        -1 -> #(host, None)
+        at -> {
+          let assert <<name:bytes-size(at), _, digits:bytes>> = bytes
+          match _octet_at(digits, 58, 0) {
+            -1 -> #(_Text.piece(name), Some(_Text.piece(digits)))
+            _ -> #(host, None)
+          }
+        }
+      }
+    }
+  }
+  match digits {
+    Some(digits) -> match _port_number(<<digits:utf8>>, 0, 0) {
+      Ok(port) if (scheme == "http" && port == 80) || (
+        scheme == "https" && port == 443
+      ) -> #(name, None)
+      Ok(port) -> #(name, Some(port))
+      Error(_) -> #(name, None)
+    }
+    None -> #(name, None)
+  }
+}
+
+_absolute(head: http1.RequestHead, host: String, body: BitArray, scheme: String) -> Result(
+  http.Request,
+  String
+) {
+  let target = match string.starts_with(head.target, "http://") || string.starts_with(
+    head.target,
+    "https://"
+  ) {
+    True -> head.target
+    False -> scheme + "://" + host + match head.target {
+      "*" -> "/*"
+      _ -> head.target
+    }
+  }
+  let address = match uri.parse(target) {
+    Ok(value) -> Ok(value)
+    Error(_) -> Error("invalid request target")
+  }?
+  Ok(
+    http.Request(
+      _method(head.method),
+      match address.scheme {
+        Some(value) -> value
+        None -> scheme
+      },
+      match address.host {
+        Some(value) -> value
+        None -> host
+      },
+      address.port,
+      match head.target {
+        "*" -> "*"
+        _ -> address.path
+      },
+      address.query,
+      head.headers,
+      body
+    )
+  )
+}
+
+_respond(
+  client: socket.Socket,
+  head: http1.RequestHead,
+  response: http.Response
+) -> Result(Nil, String) {
+  let bodyless = response.status == 204 || response.status == 304
+  let length = match bodyless {
+    True -> None
+    False -> Some(bit_array.byte_size(response.body))
+  }
+  let connection = match head.keep_alive {
+    False -> Some("close")
+    True -> match head.version {
+      http1.Version.Http10 -> Some("keep-alive")
+      _ -> None
+    }
+  }
+  let serialized = match http1.serve_head_dated(
+    head.version,
+    response.status,
+    response.headers,
+    length,
+    connection,
+    _date_for(response.headers)
+  ) {
+    Ok(bytes) -> Ok(bytes)
+    Error(_) -> {
+      _error(client, 500)
+      Error("invalid handler response")
+    }
+  }?
+  let body = match bodyless || head.method == "HEAD" {
+    True -> <<>>
+    False -> response.body
+  }
+  socket.send(client, serialized, body)
+}
+
+_error(client: socket.Socket, status: Int) -> Nil {
+  let _ = socket.send(
+    client,
+    http1.response_head(
+      http1.Version.Http11,
+      status,
+      match status {
+        426 -> [
+          #("date", socket.date()),
+          #("content-length", "0"),
+          #("connection", "close"),
+          #("upgrade", "websocket"),
+          #("sec-websocket-version", "13")
+        ]
+        _ -> [
+          #("date", socket.date()),
+          #("content-length", "0"),
+          #("connection", "close")
+        ]
+      }
+    ),
+    <<>>
+  )
+  Nil
+}
+
+// HTTP methods are case-sensitive. The general convenience parser in http
+// accepts lowercase names too, so a wire server must preserve this distinction.
+_method(name: String) -> http.Method {
+  match name {
+    "GET" -> http.Get()
+    "POST" -> http.Post()
+    "PUT" -> http.Put()
+    "PATCH" -> http.Patch()
+    "DELETE" -> http.Delete()
+    "HEAD" -> http.Head()
+    "OPTIONS" -> http.Options()
+    "TRACE" -> http.Trace()
+    "CONNECT" -> http.Connect()
+    _ -> http.Other(name)
+  }
+}
+
+_stream_length(source: body.Stream) -> Result(Int, String) {
+  let _ = match source.status >= 200 && source.status <= 599 {
+    True -> Ok(Nil)
+    False -> Error("invalid streaming status")
+  }?
+  match field_rules.response(list.map(source.headers, fn(pair) {
+    hpack.Field(_lower(pair.0), pair.1, False)
+  })) {
+    Ok(length) -> Ok(length)
+    Error(_) -> Error("invalid streaming headers")
+  }
+}
+
+_h2_stream_worker(
+  inbox: otp.Subject(_H2Message),
+  stream: Int,
+  method: String,
+  source: body.Stream,
+  timeout: Int
+) -> Nil {
+  // A small file is one DATA write for the connection, not a producer.
+  let whole = match #(source.file(), source.status == 200) {
+    #(Some(#(path, size)), True) if size <= 1048576 -> match body.read_file(
+      path
+    ) {
+      Ok(bytes) if bit_array.byte_size(bytes) == size -> Some(bytes)
+      _ -> None
+    }
+    _ -> None
+  }
+  match whole {
+    Some(bytes) -> otp.send(
+      inbox,
+      _Responded(
+        otp.me(),
+        stream,
+        method,
+        http.Response(source.status, source.headers, bytes)
+      )
+    )
+    None -> _h2_stream_producer(inbox, stream, method, source, timeout)
+  }
+}
+
+_h2_stream_producer(
+  inbox: otp.Subject(_H2Message),
+  stream: Int,
+  method: String,
+  source: body.Stream,
+  timeout: Int
+) -> Nil {
+  let accepted: otp.Subject(Result(Int, String)) = otp.new_subject()
+  let owner = otp.me()
+  otp.send(inbox, _StreamOpened(owner, stream, method, source, accepted))
+  match otp.receive(accepted, timeout) {
+    Some(Ok(grant)) if grant >= 0 -> {
+      let reply: otp.Subject(Result(Nil, String)) = otp.new_subject()
+      // The connection grants credit only while the peer's windows are open,
+      // and acknowledges chunks early only while they are; so the peer's flow
+      // control, not a local allowance, still decides how far a producer runs.
+      let _ = socket.credit(grant)
+      let output = body.Output(fn(bytes) {
+        match otp.me() == owner {
+          False -> Error("stream output belongs to its handler")
+          True -> {
+            otp.send(inbox, _StreamChunk(owner, stream, bytes, reply))
+            _h2_credit(reply, socket.credit(-1), timeout)
+          }
+        }
+      })
+      otp.send(inbox, _StreamFinished(owner, stream, source.run(output)))
+    }
+    _ -> Nil
+  }
+}
+
+// Spend one credit; wait for an acknowledgement only when none is left, and
+// collect any that have already arrived.
+_h2_credit(reply: otp.Subject(Result(Nil, String)), left: Int, timeout: Int) -> Result(
+  Nil,
+  String
+) {
+  match left >= 0 {
+    True -> _h2_collect(reply)
+    False -> match otp.receive(reply, timeout) {
+      Some(Ok(_)) -> {
+        let _ = socket.credit(1)
+        _h2_collect(reply)
+      }
+      Some(Error(reason)) -> Error(reason)
+      None -> Error("stream write timed out")
+    }
+  }
+}
+
+_h2_collect(reply: otp.Subject(Result(Nil, String))) -> Result(Nil, String) {
+  match otp.receive(reply, 0) {
+    Some(Ok(_)) -> {
+      let _ = socket.credit(1)
+      _h2_collect(reply)
+    }
+    Some(Error(reason)) -> Error(reason)
+    None -> Ok(Nil)
+  }
+}
+
+_h2_open_stream(
+  state: _H2,
+  pid: Pid,
+  stream: Int,
+  method: String,
+  source: body.Stream,
+  reply: otp.Subject(Result(Int, String)),
+  timeout: Int
+) -> #(BitArray, _H2) {
+  match state.jobs.get(pid) {
+    Some(job) if job.awaiting && job.stream == stream && job.sending == None && job.deadline > socket.now() -> match _stream_length(
+      source
+    ) {
+      Error(reason) -> {
+        otp.send(reply, Error(reason))
+        let #(out, connection) = http2.reset(
+          state.connection,
+          stream,
+          http2.ErrorCode.InternalError
+        )
+        #(
+          out,
+          _H2(
+            connection,
+            state.gathering,
+            state.jobs.insert(pid, _Job(stream, False, job.deadline, None)),
+            state.streams.delete(stream)
+          )
+        )
+      }
+      Ok(length) -> {
+        let assert Ok(headers) = _h2_fields(_dated(source.headers), [])
+        let bodyless = source.status == 204 || source.status == 304
+        let headers = match length >= 0 && !bodyless {
+          True -> [
+            hpack.Field("content-length", int.to_string(length), False),
+            ..headers
+          ]
+          False -> headers
+        }
+        let skip = bodyless || method == "HEAD"
+        let #(out, connection) = http2.respond(
+          state.connection,
+          stream,
+          source.status,
+          headers,
+          skip
+        )
+        let open = match connection.streams.get(stream) {
+          Some(found) -> found.send_window > 0 && connection.send_window > 0
+          None -> False
+        }
+        otp.send(reply, Ok(match #(skip, open) {
+          #(True, _) -> -1
+          #(False, True) -> 8
+          #(False, False) -> 0
+        }))
+        let job = _Job(
+          stream,
+          !skip,
+          socket.now() + _stream_timeout(state, stream, timeout),
+          match skip {
+            True -> None
+            False -> Some(_Sending(length, 0, None, 0))
+          }
+        )
+        #(
+          out,
+          _H2(
+            connection,
+            state.gathering,
+            state.jobs.insert(pid, job),
+            match skip {
+              True -> state.streams.delete(stream)
+              False -> state.streams
+            }
+          )
+        )
+      }
+    }
+    _ -> {
+      otp.send(reply, Error("stream is no longer open"))
+      #(<<>>, state)
+    }
+  }
+}
+
+_h2_stream_chunk(
+  state: _H2,
+  pid: Pid,
+  stream: Int,
+  bytes: BitArray,
+  reply: otp.Subject(Result(Nil, String)),
+  timeout: Int
+) -> _H2 {
+  match state.jobs.get(pid) {
+    Some(job) if job.awaiting && job.stream == stream && job.deadline > socket.now() -> match job.sending {
+      Some(sending) if sending.held < 65 && bit_array.byte_size(bytes) <= 65536 && (
+        sending.expected < 0 || sending.written + bit_array.byte_size(bytes) <= sending.expected
+      ) -> {
+        let connection = http2.send_data(state.connection, stream, bytes, False)
+        // Let the producer go on at once while the peer has granted credit
+        // and little is queued: its next chunk then shares this one's socket
+        // write. Without credit, or with 64 KiB waiting, the producer is held
+        // until the data drains.
+        let ready = match connection.streams.get(stream) {
+          Some(open) -> bit_array.byte_size(open.pending) < 65536 && open.send_window > 0 && connection.send_window > 0
+          None -> False
+        }
+        let held = match ready {
+          True -> {
+            otp.send(reply, Ok(Nil))
+            sending.held
+          }
+          False -> sending.held + 1
+        }
+        let sending = _Sending(
+          sending.expected,
+          sending.written + bit_array.byte_size(bytes),
+          Some(reply),
+          held
+        )
+        _H2(
+          connection,
+          state.gathering,
+          state.jobs.insert(
+            pid,
+            _Job(
+              stream,
+              True,
+              socket.now() + _stream_timeout(state, stream, timeout),
+              Some(sending)
+            )
+          ),
+          state.streams
+        )
+      }
+      _ -> {
+        otp.send(
+          reply,
+          Error("stream chunk violates its framing or backpressure")
+        )
+        state
+      }
+    }
+    _ -> {
+      otp.send(reply, Error("stream is no longer open"))
+      state
+    }
+  }
+}
+
+_h2_release(state: _H2, jobs: List(#(Pid, _Job))) -> _H2 {
+  match jobs {
+    [] -> state
+    [#(pid, job), ..rest] -> match #(
+      job.awaiting,
+      job.sending,
+      state.connection.streams.get(job.stream)
+    ) {
+      #(True, Some(sending), Some(stream)) if bit_array.is_empty(stream.pending) && sending.held > 0 -> match sending.reply {
+        None -> _h2_release(state, rest)
+        Some(reply) -> {
+          _h2_acks(reply, sending.held)
+          let updated = _Job(
+            job.stream,
+            True,
+            job.deadline,
+            Some(_Sending(sending.expected, sending.written, sending.reply, 0))
+          )
+          _h2_release(
+            _H2(
+              state.connection,
+              state.gathering,
+              state.jobs.insert(pid, updated),
+              state.streams
+            ),
+            rest
+          )
+        }
+      }
+      _ -> _h2_release(state, rest)
+    }
+  }
+}
+
+_h2_acks(reply: otp.Subject(Result(Nil, String)), count: Int) -> Nil {
+  match count > 0 {
+    True -> {
+      otp.send(reply, Ok(Nil))
+      _h2_acks(reply, count - 1)
+    }
+    False -> Nil
+  }
+}
+
+_h2_finish_stream(
+  state: _H2,
+  pid: Pid,
+  stream: Int,
+  result: Result(Nil, String)
+) -> #(BitArray, _H2) {
+  match state.jobs.get(pid) {
+    Some(job) if job.awaiting && job.stream == stream -> match job.sending {
+      Some(sending) -> {
+        let valid = result == Ok(Nil) && (
+          sending.expected < 0 || sending.expected == sending.written
+        ) && job.deadline > socket.now()
+        let #(out, connection) = match valid {
+          False -> http2.reset(
+            state.connection,
+            stream,
+            http2.ErrorCode.InternalError
+          )
+          True -> #(<<>>, http2.send_data(state.connection, stream, <<>>, True))
+        }
+        #(
+          out,
+          _H2(
+            connection,
+            state.gathering.delete(stream),
+            state.jobs.insert(pid, _Job(stream, False, job.deadline, None)),
+            state.streams.delete(stream)
+          )
+        )
+      }
+      None -> #(<<>>, state)
+    }
+    _ -> #(<<>>, state)
+  }
+}
+
+// HTTP/1 producers use the same bounded Output as HTTP/2. The connection
+// counts bytes and writes framing; the producer never sees the socket.
+// Files skip the producer: one up to 128 KiB is read whole (and remembered
+// for a second by the server's file cache) and leaves with its head in one
+// write; a larger one goes through sendfile on cleartext sockets.
+// Anything unusual (HEAD, TLS, a file that changed size) takes the general path.
+_h1_stream(
+  client: socket.Socket,
+  head: http1.RequestHead,
+  source: body.Stream,
+  timeout: Int
+) -> Result(#(BitArray, Bool), String) {
+  match #(source.file(), head.method == "HEAD" || source.status != 200) {
+    #(Some(#(path, size)), False) -> match size <= 131072 {
+      True -> match body.read_file(path) {
+        Ok(bytes) if bit_array.byte_size(bytes) == size -> {
+          let _ = _respond(
+            client,
+            head,
+            http.Response(source.status, source.headers, bytes)
+          )?
+          Ok(#(<<>>, !head.keep_alive))
+        }
+        _ -> _h1_stream_general(client, head, source, timeout)
+      }
+      False -> {
+        let connection = match head.keep_alive {
+          False -> Some("close")
+          True -> match head.version {
+            http1.Version.Http10 -> Some("keep-alive")
+            _ -> None
+          }
+        }
+        match http1.serve_head(
+          head.version,
+          source.status,
+          _dated(source.headers),
+          Some(size),
+          connection
+        ) {
+          Error(_) -> _h1_stream_general(client, head, source, timeout)
+          Ok(bytes) -> match socket.send_file(client, bytes, path, size) {
+            Ok(_) -> Ok(#(<<>>, !head.keep_alive))
+            Error("unsupported") -> _h1_stream_general(
+              client,
+              head,
+              source,
+              timeout
+            )
+            Error(reason) -> Error(reason)
+          }
+        }
+      }
+    }
+    _ -> _h1_stream_general(client, head, source, timeout)
+  }
+}
+
+_h1_stream_general(
+  client: socket.Socket,
+  head: http1.RequestHead,
+  source: body.Stream,
+  timeout: Int
+) -> Result(#(BitArray, Bool), String) {
+  match _stream_length(source) {
+    Error(reason) -> {
+      _error(client, 500)
+      Error(reason)
+    }
+    Ok(length) -> {
+      let skip = head.method == "HEAD" || source.status == 204 || source.status == 304
+      let chunked = !skip && length < 0 && head.version == http1.Version.Http11
+      let close = !head.keep_alive || (
+        !skip && length < 0 && head.version == http1.Version.Http10
+      )
+      let fields = list.filter_map(source.headers, fn(pair) {
+        match _lower(pair.0) == "content-length" {
+          True -> None
+          False -> Some(pair)
+        }
+      })
+      let fields = match length >= 0 && source.status != 204 && source.status != 304 {
+        True -> [#("content-length", int.to_string(length)), ..fields]
+        False -> fields
+      }
+      let fields = match chunked {
+        True -> [#("transfer-encoding", "chunked"), ..fields]
+        False -> fields
+      }
+      let fields = match close {
+        True -> [#("connection", "close"), ..fields]
+        False -> fields
+      }
+      let header = match http1.checked_response_head(
+        head.version,
+        source.status,
+        _dated(fields)
+      ) {
+        Ok(bytes) -> Ok(bytes)
+        Error(_) -> Error("invalid streaming response")
+      }?
+      let _ = socket.send(client, header, <<>>)?
+      match skip {
+        True -> Ok(#(<<>>, close))
+        False -> {
+          let previous = otp.trap_exits(True)
+          let inbox = socket.events(
+            client,
+            _Bytes,
+            _SocketClosed,
+            _WorkerExited
+          )
+          let armed = socket.arm(client)
+          let result = match armed {
+            Error(reason) -> Error(reason)
+            Ok(_) -> {
+              let pid = otp.spawn_link(fn() {
+                _h1_stream_worker(inbox, source, timeout)
+              })
+              let result = _h1_stream_wait(
+                client,
+                inbox,
+                pid,
+                length,
+                0,
+                chunked,
+                <<>>,
+                socket.now() + timeout,
+                timeout
+              )
+              otp.unlink(pid)
+              otp.kill(pid)
+              result
+            }
+          }
+          let drained = socket.passive(client)
+          let _ = otp.trap_exits(previous)
+          let buffered = result?
+          let extra = drained?
+          let _ = match bit_array.byte_size(buffered) + bit_array.byte_size(
+            extra
+          ) <= 1048576 {
+            True -> Ok(Nil)
+            False -> Error("pipelined input exceeds 1 MiB")
+          }?
+          Ok(#(<<buffered:bits, extra:bits>>, close))
+        }
+      }
+    }
+  }
+}
+
+// A producer may run ahead of the socket by a bounded credit: at most 64
+// unacknowledged chunks, and about 256 KiB (judged by the size of the chunk
+// just sent). Chunks then queue for the connection, which writes them
+// together; behind a client that stops reading, that is what stays queued.
+_h1_stream_worker(
+  inbox: otp.Subject(_H2Message),
+  source: body.Stream,
+  timeout: Int
+) -> Nil {
+  let owner = otp.me()
+  let reply: otp.Subject(Result(Nil, String)) = otp.new_subject()
+  let output = body.Output(fn(bytes) {
+    match otp.me() == owner {
+      False -> Error("stream output belongs to its handler")
+      True -> {
+        otp.send(inbox, _StreamChunk(owner, 0, bytes, reply))
+        _h1_credit(reply, socket.credit(1), bit_array.byte_size(bytes), timeout)
+      }
+    }
+  })
+  otp.send(inbox, _StreamFinished(owner, 0, source.run(output)))
+}
+
+// Collect acknowledgements already delivered; block only while too much is
+// unacknowledged. An acknowledgement carries an error once the socket write
+// failed.
+_h1_credit(
+  reply: otp.Subject(Result(Nil, String)),
+  outstanding: Int,
+  size: Int,
+  timeout: Int
+) -> Result(Nil, String) {
+  let over = outstanding > 64 || (
+    outstanding > 1 && outstanding * size > 262144
+  )
+  let wait = match over {
+    True -> timeout
+    False -> 0
+  }
+  match otp.receive(reply, wait) {
+    Some(Ok(_)) -> _h1_credit(reply, socket.credit(-1), size, timeout)
+    Some(Error(reason)) -> Error(reason)
+    None -> match over {
+      True -> Error("stream write timed out")
+      False -> Ok(Nil)
+    }
+  }
+}
+
+_h1_stream_wait(
+  client: socket.Socket,
+  inbox: otp.Subject(_H2Message),
+  pid: Pid,
+  expected: Int,
+  written: Int,
+  chunked: Bool,
+  buffered: BitArray,
+  deadline: Int,
+  timeout: Int
+) -> Result(BitArray, String) {
+  _h1_stream_next(
+    client,
+    inbox,
+    pid,
+    expected,
+    written,
+    chunked,
+    buffered,
+    _Out(0, []),
+    deadline,
+    timeout
+  )
+}
+
+// Chunks are acknowledged as they arrive and gathered while more are already
+// waiting; the gathered bytes leave in one write when the mailbox is empty or
+// 64 KiB have accumulated. The end of the stream shares the last write.
+_h1_stream_next(
+  client: socket.Socket,
+  inbox: otp.Subject(_H2Message),
+  pid: Pid,
+  expected: Int,
+  written: Int,
+  chunked: Bool,
+  buffered: BitArray,
+  out: _Out,
+  deadline: Int,
+  timeout: Int
+) -> Result(BitArray, String) {
+  match out.parts == [] {
+    False -> match otp.receive(inbox, 0) {
+      Some(message) -> _h1_stream_message(
+        client,
+        inbox,
+        pid,
+        expected,
+        written,
+        chunked,
+        buffered,
+        out,
+        deadline,
+        timeout,
+        message
+      )
+      None -> {
+        let _ = _out_send(client, out, <<>>)?
+        _h1_stream_next(
+          client,
+          inbox,
+          pid,
+          expected,
+          written,
+          chunked,
+          buffered,
+          _Out(0, []),
+          deadline,
+          timeout
+        )
+      }
+    }
+    True -> {
+      let left = deadline - socket.now()
+      match left <= 0 {
+        True -> Error("stream producer timed out")
+        False -> match otp.receive(inbox, left) {
+          None -> Error("stream producer timed out")
+          Some(message) -> _h1_stream_message(
+            client,
+            inbox,
+            pid,
+            expected,
+            written,
+            chunked,
+            buffered,
+            out,
+            deadline,
+            timeout,
+            message
+          )
+        }
+      }
+    }
+  }
+}
+
+_h1_stream_message(
+  client: socket.Socket,
+  inbox: otp.Subject(_H2Message),
+  pid: Pid,
+  expected: Int,
+  written: Int,
+  chunked: Bool,
+  buffered: BitArray,
+  out: _Out,
+  deadline: Int,
+  timeout: Int,
+  message: _H2Message
+) -> Result(BitArray, String) {
+  match message {
+    _Bytes(bytes) -> {
+      let _ = match bit_array.byte_size(buffered) + bit_array.byte_size(bytes) <= 1048576 {
+        True -> Ok(Nil)
+        False -> Error("pipelined input exceeds 1 MiB")
+      }?
+      let _ = socket.arm(client)?
+      _h1_stream_next(
+        client,
+        inbox,
+        pid,
+        expected,
+        written,
+        chunked,
+        <<buffered:bits, bytes:bits>>,
+        out,
+        deadline,
+        timeout
+      )
+    }
+    _SocketClosed(reason) -> Error(reason)
+    _WorkerExited(_, _) -> Error("stream producer or supervisor exited")
+    _StreamChunk(owner, 0, bytes, reply) if owner == pid -> {
+      let size = bit_array.byte_size(bytes)
+      match size <= 65536 && (expected < 0 || written + size <= expected) {
+        False -> {
+          otp.send(reply, Error("stream exceeds Content-Length"))
+          Error("stream exceeds Content-Length")
+        }
+        True -> {
+          otp.send(reply, Ok(Nil))
+          // The producer's bytes go out as they are, between their frame
+          // parts: never copied into one binary.
+          let parts = match #(chunked, size) {
+            #(_, 0) -> out.parts
+            #(True, _) -> [
+              <<"\r\n":utf8>>,
+              bytes,
+              http1.chunk_head(size),
+              ..out.parts
+            ]
+            #(False, _) -> [bytes, ..out.parts]
+          }
+          let out = _Out(out.size + size, parts)
+          let out = match out.size >= 65536 {
+            True -> {
+              let _ = _out_send(client, out, <<>>)?
+              _Out(0, [])
+            }
+            False -> out
+          }
+          _h1_stream_next(
+            client,
+            inbox,
+            pid,
+            expected,
+            written + size,
+            chunked,
+            buffered,
+            out,
+            socket.now() + timeout,
+            timeout
+          )
+        }
+      }
+    }
+    _StreamFinished(owner, 0, result) if owner == pid -> {
+      // A failed or short producer still delivers what it wrote; closing the
+      // connection afterwards is what tells the client the body was cut short.
+      let complete = match result {
+        Error(reason) -> Error(reason)
+        Ok(_) -> match expected < 0 || expected == written {
+          True -> Ok(Nil)
+          False -> Error("stream falls short of Content-Length")
+        }
+      }
+      let _ = match complete {
+        Error(reason) -> {
+          let _ = match out.parts {
+            [] -> Ok(Nil)
+            _ -> _out_send(client, out, <<>>)
+          }
+          Error(reason)
+        }
+        Ok(_) -> Ok(Nil)
+      }?
+      let last = match chunked {
+        True -> http1.last_chunk([])
+        False -> <<>>
+      }
+      let _ = match out.parts == [] && bit_array.is_empty(last) {
+        True -> Ok(Nil)
+        False -> _out_send(client, out, last)
+      }?
+      // Wait for this linked worker's exit before returning to passive HTTP.
+      // Otherwise a queued EXIT could be mistaken for a later worker failure.
+      match otp.receive_exit(1000) {
+        Some(down) if down.pid == pid -> Ok(buffered)
+        _ -> Error("stream producer or supervisor did not finish")
+      }
+    }
+    _ -> Error("unexpected streaming message")
+  }
+}
+
+// Stream output waiting for one write: its parts, newest first, and how many
+// bytes of chunk data they hold.
+class _Out(size: Int, parts: List(BitArray))
+
+_out_send(client: socket.Socket, out: _Out, last: BitArray) -> Result(
+  Nil,
+  String
+) {
+  socket.send_parts(client, <<>>, list.reverse([last, ..out.parts]))
+}
+
+_is_websocket(fields: List(hpack.Field)) -> Bool {
+  list.any(fields, fn(field) {
+    field.name == ":method" && field.value == "CONNECT"
+  }) && list.any(fields, fn(field) {
+    field.name == ":protocol" && field.value == "websocket"
+  })
+}
+
+_stream_timeout(state: _H2, stream: Int, timeout: Int) -> Int {
+  match state.gathering.get(stream) {
+    Some(found) if found.websocket != None -> timeout * 2
+    _ -> timeout
+  }
+}
+
+_h2_websocket(
+  state: _H2,
+  stream: Int,
+  fields: List(hpack.Field),
+  end: Bool,
+  inbox: otp.Subject(_H2Message),
+  settings: Options,
+  app: Application
+) -> #(BitArray, _H2) {
+  match state.jobs.size() >= state.connection.local.max_concurrent_streams {
+    True -> {
+      let #(out, connection) = http2.reset(
+        state.connection,
+        stream,
+        http2.ErrorCode.RefusedStream
+      )
+      #(out, _H2(connection, state.gathering, state.jobs, state.streams))
+    }
+    False -> {
+      let #(request, method) = _h2_request(fields, <<>>)
+      let pid = otp.spawn_link(fn() {
+        let channel: otp.Subject(_Item) = otp.new_subject()
+        let owner = otp.me()
+        otp.send(inbox, _WsReady(owner, stream, channel))
+        match app.websocket(request) {
+          None -> otp.send(
+            inbox,
+            _Responded(owner, stream, method, http.text(404, "Not found"))
+          )
+          Some(route) -> {
+            let read = fn(wait) {
+              match otp.receive(channel, wait) {
+                None -> Error("timeout")
+                Some(_In(bytes)) -> {
+                  otp.send(
+                    inbox,
+                    _WsConsumed(owner, stream, bit_array.byte_size(bytes))
+                  )
+                  Ok(upgrade.Input(bytes))
+                }
+                Some(_Push(frame)) -> Ok(upgrade.Pushed(frame))
+                Some(_Closed) -> Error("closed")
+                Some(_Failed(reason)) -> Error(reason)
+              }
+            }
+            // Pushed frames join this conversation's input channel; the
+            // conversation writes them between reads. A pusher fails once
+            // the conversation has ended.
+            let _ = match route.opened() {
+              Some(open) -> Some(otp.spawn_link(fn() {
+                open(upgrade.pusher(fn(frame) {
+                  match otp.is_alive(owner) {
+                    True -> {
+                      otp.send(channel, _Push(frame))
+                      Ok(Nil)
+                    }
+                    False -> Error("closed")
+                  }
+                }))
+              }))
+              None -> None
+            }
+            match upgrade.connect_stream(
+              list.map(fields, fn(field) {
+                #(field.name, field.value)
+              }),
+              route,
+              read,
+              settings.max_body,
+              settings.request_timeout
+            ) {
+              Error(_) -> otp.send(
+                inbox,
+                _Responded(
+                  owner,
+                  stream,
+                  method,
+                  http.text(400, "Invalid WebSocket request")
+                )
+              )
+              Ok(source) -> _h2_stream_worker(
+                inbox,
+                stream,
+                method,
+                source,
+                settings.request_timeout
+              )
+            }
+          }
+        }
+      })
+      let input = _WsInput(None, [], [], 0, -1, end)
+      #(
+        <<>>,
+        _H2(
+          state.connection,
+          state.gathering.insert(
+            stream,
+            _Gathering(fields, [], 0, False, Some(input), False, None)
+          ),
+          state.jobs.insert(
+            pid,
+            _Job(
+              stream,
+              True,
+              socket.now() + settings.request_timeout * 2,
+              None
+            )
+          ),
+          state.streams.insert(stream, pid)
+        )
+      )
+    }
+  }
+}
+
+_h2_small_body(fields: List(hpack.Field)) -> Bool {
+  match fields {
+    [] -> False
+    [field, ..rest] -> match field.name {
+      "content-length" -> match int.parse(field.value) {
+        Ok(length) -> length <= 65536
+        Error(_) -> False
+      }
+      _ -> _h2_small_body(rest)
+    }
+  }
+}
+
+// A request with a body, built once from its HEADERS.
+_h2_known(fields: List(hpack.Field), app: Application) -> _Known {
+  let #(request, method) = _h2_request(fields, <<>>)
+  _Known(request, method, match app.has_uploads() {
+    True -> app.upload(request)
+    False -> None
+  })
+}
+
+// An upload uses the same bounded input channel as a WebSocket stream: DATA
+// is queued up to max_body, delivered one piece at a time, and credited back
+// to the peer as the handler consumes it.
+_h2_upload(
+  state: _H2,
+  stream: Int,
+  fields: List(hpack.Field),
+  handler: fn(http.Request, body.Reader) -> http.Response,
+  inbox: otp.Subject(_H2Message),
+  settings: Options
+) -> #(BitArray, _H2) {
+  match state.jobs.size() >= state.connection.local.max_concurrent_streams {
+    True -> {
+      let #(out, connection) = http2.reset(
+        state.connection,
+        stream,
+        http2.ErrorCode.RefusedStream
+      )
+      #(out, _H2(connection, state.gathering, state.jobs, state.streams))
+    }
+    False -> {
+      let #(request, method) = _h2_request(fields, <<>>)
+      let pid = otp.spawn_link(fn() {
+        let channel: otp.Subject(_Item) = otp.new_subject()
+        let owner = otp.me()
+        otp.send(inbox, _WsReady(owner, stream, channel))
+        let reader = body.Reader(fn(wait) {
+          match otp.receive(channel, wait) {
+            None -> Error("request body timed out")
+            Some(_In(bytes)) -> {
+              otp.send(
+                inbox,
+                _WsConsumed(owner, stream, bit_array.byte_size(bytes))
+              )
+              Ok(Some(bytes))
+            }
+            Some(_Closed) -> Ok(None)
+            Some(_Failed(reason)) -> Error(reason)
+            Some(_) -> Error("unexpected request body input")
+          }
+        })
+        otp.send(
+          inbox,
+          _Responded(owner, stream, method, handler(request, reader))
+        )
+      })
+      let input = _WsInput(None, [], [], 0, -1, False)
+      #(
+        <<>>,
+        _H2(
+          state.connection,
+          state.gathering.insert(
+            stream,
+            _Gathering(fields, [], 0, False, Some(input), True, None)
+          ),
+          state.jobs.insert(
+            pid,
+            _Job(stream, True, socket.now() + settings.request_timeout, None)
+          ),
+          state.streams.insert(stream, pid)
+        )
+      )
+    }
+  }
+}
+
+_ws_store(state: _H2, stream: Int, found: _Gathering, input: _WsInput) -> _H2 {
+  _H2(
+    state.connection,
+    state.gathering.insert(
+      stream,
+      _Gathering(found.fields, [], 0, False, Some(input), found.upload, None)
+    ),
+    state.jobs,
+    state.streams
+  )
+}
+
+_ws_deliver(input: _WsInput) -> _WsInput {
+  match #(input.channel, input.busy) {
+    #(Some(channel), -1) -> match input.front {
+      [bytes, ..rest] -> {
+        otp.send(channel, _In(bytes))
+        _WsInput(
+          input.channel,
+          rest,
+          input.back,
+          input.size,
+          bit_array.byte_size(bytes),
+          input.ended
+        )
+      }
+      [] -> match input.back {
+        [] -> match input.ended {
+          True -> {
+            otp.send(channel, _Closed())
+            _WsInput(input.channel, [], [], input.size, -2, True)
+          }
+          False -> input
+        }
+        _ -> _ws_deliver(
+          _WsInput(
+            input.channel,
+            list.reverse(input.back),
+            [],
+            input.size,
+            -1,
+            input.ended
+          )
+        )
+      }
+    }
+    _ -> input
+  }
+}
+
+_ws_ready(state: _H2, pid: Pid, stream: Int, channel: otp.Subject(_Item)) -> _H2 {
+  match #(state.jobs.get(pid), state.gathering.get(stream)) {
+    #(Some(job), Some(found)) if job.awaiting && job.stream == stream -> match found.websocket {
+      Some(input) if input.channel == None -> _ws_store(
+        state,
+        stream,
+        found,
+        _ws_deliver(
+          _WsInput(
+            Some(channel),
+            input.front,
+            input.back,
+            input.size,
+            input.busy,
+            input.ended
+          )
+        )
+      )
+      _ -> state
+    }
+    _ -> state
+  }
+}
+
+_ws_consumed(state: _H2, pid: Pid, stream: Int, size: Int) -> #(BitArray, _H2) {
+  match #(state.jobs.get(pid), state.gathering.get(stream)) {
+    #(Some(job), Some(found)) if job.awaiting && job.stream == stream -> match found.websocket {
+      Some(input) if input.busy == size && size > 0 -> {
+        let state = _ws_store(
+          state,
+          stream,
+          found,
+          _ws_deliver(
+            _WsInput(
+              input.channel,
+              input.front,
+              input.back,
+              input.size - size,
+              -1,
+              input.ended
+            )
+          )
+        )
+        _h2_consumed(state, stream, size)
+      }
+      _ -> #(<<>>, state)
+    }
+    _ -> #(<<>>, state)
+  }
+}
+
+_h2_consumed(state: _H2, stream: Int, size: Int) -> #(BitArray, _H2) {
+  // A later RST in the same receive batch may already have discarded credit
+  // for earlier DATA events. Do not grant it twice while draining those events.
+  match http2.pending_input(state.connection, stream) == 0 {
+    True -> #(<<>>, state)
+    False -> {
+      let assert Ok(#(out, connection)) = http2.consume(
+        state.connection,
+        stream,
+        size
+      )
+      #(out, _H2(connection, state.gathering, state.jobs, state.streams))
+    }
+  }
+}
+
+_ws_abort(state: _H2, stream: Int, code: http2.ErrorCode) -> #(BitArray, _H2) {
+  let #(out, connection) = http2.reset(state.connection, stream, code)
+  #(
+    out,
+    _h2_cancel(
+      _H2(connection, state.gathering, state.jobs, state.streams),
+      stream
+    )
+  )
+}
+
+_ws_push(state: _H2, stream: Int, bytes: BitArray, end: Bool, settings: Options) -> #(
+  BitArray,
+  _H2
+) {
+  match state.gathering.get(stream) {
+    Some(found) -> match found.websocket {
+      Some(input) -> match input.size + bit_array.byte_size(bytes) > settings.max_body {
+        True -> _ws_abort(state, stream, http2.ErrorCode.EnhanceYourCalm)
+        False -> {
+          let back = match bytes {
+            <<>> -> input.back
+            _ -> [bytes, ..input.back]
+          }
+          let input = _ws_deliver(
+            _WsInput(
+              input.channel,
+              input.front,
+              back,
+              input.size + bit_array.byte_size(bytes),
+              input.busy,
+              input.ended || end
+            )
+          )
+          let state = _ws_store(state, stream, found, input)
+          let jobs = match state.streams.get(stream) {
+            Some(pid) -> match state.jobs.get(pid) {
+              Some(job) if bit_array.byte_size(bytes) > 0 -> state.jobs.insert(
+                pid,
+                _Job(
+                  stream,
+                  job.awaiting,
+                  socket.now() + settings.request_timeout * 2,
+                  job.sending
+                )
+              )
+              _ -> state.jobs
+            }
+            None -> state.jobs
+          }
+          #(<<>>, _H2(state.connection, state.gathering, jobs, state.streams))
+        }
+      }
+      None -> #(<<>>, state)
+    }
+    None -> #(<<>>, state)
+  }
+}
+
+// Field names are almost always lowercase already; fold only when a byte
+// says otherwise, rather than running Unicode case mapping on each one.
+_lower(name: String) -> String {
+  match _has_upper(<<name:utf8>>) {
+    True -> string.lowercase(name)
+    False -> name
+  }
+}
+
+_has_upper(bytes: BitArray) -> Bool {
+  match bytes {
+    <<c, rest:bytes>> -> match c >= 65 && c <= 90 {
+      True -> True
+      False -> _has_upper(rest)
+    }
+    _ -> False
+  }
+}
+
+// RFC 9110 section 6.6.1: an origin server with a clock sends Date. A handler
+// may set its own; the connection's cached text is used otherwise.
+_dated(headers: List(#(String, String))) -> List(#(String, String)) {
+  match _date_for(headers) {
+    Some(date) -> [#("date", date), ..headers]
+    None -> headers
+  }
+}
+
+// The server's date, unless the handler set its own.
+_date_for(headers: List(#(String, String))) -> Option(String) {
+  match list.any(headers, fn(field) { _is_date(field.0) }) {
+    True -> None
+    False -> Some(socket.date())
+  }
+}
+
+_is_date(name: String) -> Bool {
+  match name {
+    "date" -> True
+    "Date" -> True
+    _ -> string.byte_size(name) == 4 && string.lowercase(name) == "date"
+  }
+}
+
+// A port's digits; the Host field was checked by the parser. -1 is invalid.
+_port_number(bytes: BitArray, value: Int, digits: Int) -> Result(Int, Nil) {
+  match bytes {
+    <<c, rest:bytes>> if c >= 48 && c <= 57 && digits < 5 -> _port_number(
+      rest,
+      value * 10 + c - 48,
+      digits + 1
+    )
+    <<>> if digits > 0 -> Ok(value)
+    _ -> Error(Nil)
+  }
+}
+
+_connect_head(head: Option(http1.RequestHead)) -> Bool {
+  match head {
+    Some(found) -> found.method == "CONNECT"
+    None -> False
+  }
+}
+
+_is_connect(fields: List(hpack.Field)) -> Bool {
+  list.any(fields, fn(field) {
+    field.name == ":method" && field.value == "CONNECT"
+  })
+}
+
+// --- HTTP/3 ------------------------------------------------------------------------------
+
+class _Udp {}
+
+class _Address {}
+
+external _Datagrams from erlang "whiplash_udp" {
+  open(address: String, port: Int) -> Result(_Udp, String)
+
+  recv(socket: _Udp, timeout: Int) -> Result(#(_Address, BitArray), String)
+
+  send(socket: _Udp, to: _Address, data: BitArray) -> Result(Nil, String)
+
+  close(socket: _Udp) -> Nil
+
+  token(secret: BitArray, address: _Address, original: BitArray, now: Int) -> BitArray
+
+  check_token(
+    secret: BitArray,
+    address: _Address,
+    token: BitArray,
+    now: Int
+  ) -> Result(BitArray, Nil)
+
+  address_token(address: _Address, secret: BitArray, now: Int) -> BitArray
+
+  check_address_token(
+    secret: BitArray,
+    address: _Address,
+    token: BitArray,
+    now: Int
+  ) -> Bool
+}
+
+external _Random from erlang "whiplash_quic_crypto" {
+  random(size: Int) -> BitArray
+}
+
+// A connection tells the router which connection IDs route to it from now
+// on and which no longer do; a finished connection sends all of its IDs as
+// gone.
+class _Routes(
+  added: List(BitArray),
+  gone: List(BitArray),
+  inbox: Option(otp.Subject(_H3In))
+)
+
+// A started connection's inbox, and the IDs that route to it.
+class _Ready(inbox: otp.Subject(_H3In), ids: List(BitArray))
+
+external _H3Mailbox from erlang "whiplash_udp" {
+  inbox(
+    exited: fn(Pid, String) -> m,
+    create: fn(
+      fn(m) -> Nil,
+      fn(Int) -> Option(m),
+      fn() -> m,
+      fn() -> Option(Pid),
+      fn(Int, m) -> otp.Timer,
+      fn(Pid, m) -> Nil
+    ) -> otp.Subject(m),
+    timer: fn(fn() -> Bool, fn() -> Option(Int)) -> otp.Timer
+  ) -> otp.Subject(m)
+}
+
+// What a connection process reads: datagrams from the router, chunks and
+// ends from its stream producers, and exits of linked processes.
+class _H3In {}
+
+class _H3Datagram(from: _Address, bytes: BitArray) is _H3In
+
+class _H3Chunk(
+  pid: Pid,
+  stream: Int,
+  bytes: BitArray,
+  reply: otp.Subject(Result(Nil, String))
+) is _H3In
+
+class _H3Finished(pid: Pid, stream: Int, result: Result(Nil, String)) is _H3In
+
+class _H3Exited(pid: Pid, reason: String) is _H3In
+
+// A stream worker (WebSocket or upload) is ready for the request body.
+class _H3Ready(pid: Pid, stream: Int, channel: otp.Subject(_Item)) is _H3In
+
+// A stream worker consumed bytes of its input: the peer may send more.
+class _H3Consumed(stream: Int, size: Int) is _H3In
+
+// A stream worker's whole response.
+class _H3Answer(pid: Pid, stream: Int, method: String, response: http.Response) is _H3In
+
+// A stream worker's streamed response: the connection sends its head and
+// replies whether the producer should run.
+class _H3Open(
+  pid: Pid,
+  stream: Int,
+  method: String,
+  source: body.Stream,
+  reply: otp.Subject(Bool)
+) is _H3In
+
+// A request body on its way: gathered whole for ordinary routes, or fed to a
+// worker's channel (queued until the worker is ready) for WebSockets and
+// upload routes.
+class _H3Body {}
+
+class _Gather(fields: List(hpack.Field), chunks: List(BitArray), size: Int) is _H3Body
+
+// A fed body counts its size against a limit: max_body for uploads, none
+// (-1) for WebSocket streams, whose messages are bounded one by one.
+class _Feed(
+  channel: Option(otp.Subject(_Item)),
+  queued: List(_Item),
+  size: Int,
+  limit: Int
+) is _H3Body
+
+// One running producer: its process, the length it announced (-1 when
+// unknown), what it has written, and its reply when it is held back.
+class _H3Producer(
+  pid: Pid,
+  expected: Int,
+  written: Int,
+  waiting: Option(otp.Subject(Result(Nil, String)))
+)
+
+// The router owns one UDP socket, on the TCP listener's port. Datagrams go to
+// connection processes by destination connection ID; an Initial with an
+// unknown ID starts a new connection, a temporary child like an HTTP/1 one.
+_start_h3(
+  tree: supervisor.Supervisor,
+  port: Int,
+  tls: Tls,
+  settings: Options,
+  app: Application
+) -> Result(Nil, String) {
+  let identity = quic_tls.load_identity(tls.certificate, tls.key)?
+  let opened: otp.Subject(Result(Nil, String)) = otp.new_subject()
+  let _ = supervisor.add(tree, supervisor.worker("h3", fn() {
+    Ok(otp.spawn_link(fn() {
+      match _Datagrams.open(settings.address(), port) {
+        Error(reason) -> otp.send(opened, Error(reason))
+        Ok(udp) -> {
+          // This process lives as long as the listener: it owns the table
+          // that lets each session ticket open 0-RTT once.
+          quic_tls.anti_replay()
+          otp.send(opened, Ok(Nil))
+          let gone: otp.Subject(_Routes) = otp.new_subject()
+          _h3_route(
+            udp,
+            dict.empty(),
+            gone,
+            tree,
+            identity,
+            _Random.random(32),
+            settings,
+            app
+          )
+        }
+      }
+    }))
+  }))?
+  match otp.receive(opened, 5000) {
+    Some(result) -> result
+    None -> Error("the HTTP/3 listener did not start")
+  }
+}
+
+_h3_route(
+  udp: _Udp,
+  routes: Dict(BitArray, otp.Subject(_H3In)),
+  gone: otp.Subject(_Routes),
+  tree: supervisor.Supervisor,
+  identity: quic_tls.Identity,
+  secret: BitArray,
+  settings: Options,
+  app: Application
+) -> Nil {
+  let routes = _h3_forget(routes, gone)
+  match _Datagrams.recv(udp, 50) {
+    Error("timeout") -> _h3_route(
+      udp,
+      routes,
+      gone,
+      tree,
+      identity,
+      secret,
+      settings,
+      app
+    )
+    Error(_) -> _Datagrams.close(udp)
+    Ok(#(from, datagram)) -> {
+      let routes = match _h3_destination(datagram) {
+        None -> routes
+        Some(id) -> match routes.get(id) {
+          Some(inbox) -> {
+            otp.send(inbox, _H3Datagram(from, datagram))
+            routes
+          }
+          None -> match datagram {
+            <<1:size(1), 1:size(1), 0:size(2), _:bits>> -> match settings.retry() {
+              False -> _h3_start(
+                udp,
+                from,
+                datagram,
+                _Unproven(),
+                routes,
+                gone,
+                tree,
+                identity,
+                settings,
+                app
+              )
+              True -> _h3_retry(
+                udp,
+                from,
+                datagram,
+                routes,
+                gone,
+                tree,
+                identity,
+                secret,
+                settings,
+                app
+              )
+            }
+            _ -> routes
+          }
+        }
+      }
+      _h3_route(udp, routes, gone, tree, identity, secret, settings, app)
+    }
+  }
+}
+
+// With `with_retry`, a client's first Initial is answered with a Retry
+// carrying a token bound to its address; the Initial that comes back with a
+// valid token starts the connection, and one with a bad token is refused
+// with INVALID_TOKEN (RFC 9000 section 8.1.2). Nothing is kept per client
+// until then.
+_h3_retry(
+  udp: _Udp,
+  from: _Address,
+  datagram: BitArray,
+  routes: Dict(BitArray, otp.Subject(_H3In)),
+  gone: otp.Subject(_Routes),
+  tree: supervisor.Supervisor,
+  identity: quic_tls.Identity,
+  secret: BitArray,
+  settings: Options,
+  app: Application
+) -> Dict(BitArray, otp.Subject(_H3In)) {
+  match #(quic.initial_token(datagram), _h3_destination(datagram)) {
+    #(Ok(<<>>), Some(original)) if bit_array.byte_size(datagram) >= 1200 -> {
+      let token = _Datagrams.token(secret, from, original, _now())
+      let _ = match quic.retry(datagram, _Random.random(8), token) {
+        Ok(packet) -> _Datagrams.send(udp, from, packet)
+        Error(_) -> Ok(Nil)
+      }
+      routes
+    }
+    #(Ok(<<>>), _) -> routes
+    #(Ok(token), _) -> match _Datagrams.check_token(secret, from, token, _now()) {
+      Ok(original) -> _h3_start(
+        udp,
+        from,
+        datagram,
+        _Retried(original, secret),
+        routes,
+        gone,
+        tree,
+        identity,
+        settings,
+        app
+      )
+      // A token from NEW_TOKEN on an earlier connection: no Retry needed.
+      Error(_) if _Datagrams.check_address_token(secret, from, token, _now()) -> _h3_start(
+        udp,
+        from,
+        datagram,
+        _Proven(secret),
+        routes,
+        gone,
+        tree,
+        identity,
+        settings,
+        app
+      )
+      Error(_) -> {
+        let _ = match quic.refuse(
+          datagram,
+          identity,
+          0x0b,
+          "invalid token",
+          _now()
+        ) {
+          Ok(out) -> _h3_send(udp, from, out)
+          Error(_) -> Nil
+        }
+        routes
+      }
+    }
+    #(Error(_), _) -> routes
+  }
+}
+
+_h3_forget(
+  routes: Dict(BitArray, otp.Subject(_H3In)),
+  gone: otp.Subject(_Routes)
+) -> Dict(
+  BitArray,
+  otp.Subject(_H3In)
+) {
+  match otp.receive(gone, 0) {
+    None -> routes
+    Some(_Routes(added, removed, inbox)) -> {
+      let routes = list.fold(
+        removed,
+        routes,
+        fn(all: Dict(BitArray, otp.Subject(_H3In)), id: BitArray) {
+          all.delete(id)
+        }
+      )
+      let routes = match inbox {
+        Some(inbox) -> list.fold(
+          added,
+          routes,
+          fn(all: Dict(BitArray, otp.Subject(_H3In)), id: BitArray) {
+            all.insert(id, inbox)
+          }
+        )
+        None -> routes
+      }
+      _h3_forget(routes, gone)
+    }
+  }
+}
+
+// The destination connection ID: in a long header after the version; in a
+// short header the eight octets this server always issues.
+_h3_destination(datagram: BitArray) -> Option(BitArray) {
+  match datagram {
+    <<1:size(1), _:size(7), _:size(32), length, id:bytes-size(length), _:bits>> -> Some(
+      id
+    )
+    <<0:size(1), 1:size(1), _:size(6), id:bytes-size(8), _:bits>> -> Some(id)
+    _ -> None
+  }
+}
+
+// How a new connection's client address stands: not yet proven, proven by
+// a Retry (with the original destination ID its token carried), or proven by
+// a token from an earlier connection. Proven clients are given a NEW_TOKEN
+// token, under the listener's secret, for next time.
+class _Admission {}
+
+class _Unproven is _Admission {}
+
+class _Retried(original: BitArray, secret: BitArray) is _Admission
+
+class _Proven(secret: BitArray) is _Admission
+
+_h3_start(
+  udp: _Udp,
+  from: _Address,
+  datagram: BitArray,
+  admission: _Admission,
+  routes: Dict(BitArray, otp.Subject(_H3In)),
+  gone: otp.Subject(_Routes),
+  tree: supervisor.Supervisor,
+  identity: quic_tls.Identity,
+  settings: Options,
+  app: Application
+) -> Dict(BitArray, otp.Subject(_H3In)) {
+  let ready: otp.Subject(Option(_Ready)) = otp.new_subject()
+  let child = supervisor.worker("h3-" + int.to_string(socket.unique()), fn() {
+    Ok(otp.spawn_link(fn() {
+      // Producers are linked: a producer's exit is a stream's failure, and
+      // the supervisor's exit still ends the connection.
+      let _ = otp.trap_exits(True)
+      let inbox: otp.Subject(_H3In) = _H3Mailbox.inbox(
+        fn(pid: Pid, reason: String) -> _H3In { _H3Exited(pid, reason) },
+        otp.make_subject,
+        otp.make_timer
+      )
+      let accepted = match admission {
+        _Retried(original, secret) -> _h3_token(
+          quic.accept_retried(datagram, identity, original, _now()),
+          from,
+          secret
+        )
+        _Proven(secret) -> _h3_token(
+          quic.accept_validated(datagram, identity, _now()),
+          from,
+          secret
+        )
+        _Unproven -> quic.accept(datagram, identity, _now())
+      }
+      match accepted {
+        Error(_) -> otp.send(ready, None)
+        Ok(#(c, events, out)) -> {
+          let ids = quic.ids(c)
+          otp.send(ready, Some(_Ready(inbox, ids)))
+          _h3_send(udp, from, out)
+          let #(h3, _) = http3.server()
+          let state = _h3_events(
+            _H3(c, h3, dict.empty(), dict.empty()),
+            events,
+            inbox,
+            settings,
+            app
+          )
+          _h3_loop(
+            udp,
+            from,
+            inbox,
+            state,
+            ids,
+            gone,
+            _now() + settings.request_timeout,
+            settings,
+            app
+          )
+        }
+      }
+    }))
+  }).with_restart(supervisor.Restart.Temporary).with_shutdown(1000)
+  match supervisor.add(tree, child) {
+    Error(_) -> routes
+    Ok(_) -> match otp.receive(ready, 1000) {
+      Some(Some(_Ready(inbox, ids))) -> list.fold(
+        ids,
+        routes,
+        fn(all: Dict(BitArray, otp.Subject(_H3In)), id: BitArray) {
+          all.insert(
+            id,
+            inbox
+          )
+        }
+      )
+      _ -> routes
+    }
+  }
+}
+
+// A client whose address is proven gets a token to skip Retry next time.
+_h3_token(
+  accepted: Result(
+    #(quic.Connection, List(quic.Event), List(BitArray)),
+    quic_wire.QuicError
+  ),
+  from: _Address,
+  secret: BitArray
+) -> Result(
+  #(quic.Connection, List(quic.Event), List(BitArray)),
+  quic_wire.QuicError
+) {
+  match accepted {
+    Ok(#(c, events, out)) -> Ok(
+      #(
+        quic.send_token(c, _Datagrams.address_token(from, secret, _now())),
+        events,
+        out
+      )
+    )
+    Error(problem) -> Error(problem)
+  }
+}
+
+// One connection's QUIC state, its HTTP/3 state, request bodies being
+// gathered by stream, and running response producers by stream.
+class _H3(
+  quic: quic.Connection,
+  h3: http3.Connection,
+  bodies: Dict(Int, _H3Body),
+  producers: Dict(Int, _H3Producer)
+)
+
+_h3_loop(
+  udp: _Udp,
+  from: _Address,
+  inbox: otp.Subject(_H3In),
+  state: _H3,
+  ids: List(BitArray),
+  gone: otp.Subject(_Routes),
+  idle: Int,
+  settings: Options,
+  app: Application
+) -> Nil {
+  let now = _now()
+  // A running producer keeps the connection; the peer's idle timeout still
+  // applies on its side.
+  let idle = match state.producers.is_empty() {
+    True -> idle
+    False -> int.max(idle, now + settings.request_timeout)
+  }
+  let wake = match quic.next_timeout(state.quic) {
+    Some(at) -> int.min(at, idle)
+    None -> idle
+  }
+  match quic.is_closed(state.quic) || now >= idle {
+    True -> _h3_end(udp, from, state, ids, gone, "idle")
+    False -> match otp.receive(inbox, int.max(0, wake - now)) {
+      None -> {
+        let #(out, c) = quic.on_timeout(state.quic, _now())
+        _h3_send(udp, from, out)
+        _h3_loop(
+          udp,
+          from,
+          inbox,
+          _h3_release(_H3(c, state.h3, state.bodies, state.producers)),
+          ids,
+          gone,
+          idle,
+          settings,
+          app
+        )
+      }
+      Some(_H3Datagram(at, datagram)) -> match quic.receive_from(
+        state.quic,
+        datagram,
+        at != from,
+        _now()
+      ) {
+        Error(_) -> _h3_loop(
+          udp,
+          from,
+          inbox,
+          state,
+          ids,
+          gone,
+          idle,
+          settings,
+          app
+        )
+        Ok(#(c, events, out)) -> {
+          _h3_send(udp, at, out)
+          // The client moved: everything goes to its new address.
+          let moved = list.any(events, fn(event: quic.Event) {
+            match event {
+              quic.Migrated -> True
+              _ -> False
+            }
+          })
+          let from = match moved {
+            True -> at
+            False -> from
+          }
+          let ids = _h3_reroute(c, ids, inbox, gone)
+          let state = _h3_events(
+            _H3(c, state.h3, state.bodies, state.producers),
+            events,
+            inbox,
+            settings,
+            app
+          )
+          let state = _h3_flush(udp, from, state)
+          _h3_loop(
+            udp,
+            from,
+            inbox,
+            state,
+            ids,
+            gone,
+            _now() + settings.request_timeout,
+            settings,
+            app
+          )
+        }
+      }
+      Some(_H3Chunk(pid, stream, bytes, reply)) -> {
+        let state = _h3_flush(
+          udp,
+          from,
+          _h3_chunk(state, pid, stream, bytes, reply)
+        )
+        _h3_loop(udp, from, inbox, state, ids, gone, idle, settings, app)
+      }
+      Some(_H3Finished(pid, stream, result)) -> {
+        let state = _h3_flush(
+          udp,
+          from,
+          _h3_finished(state, pid, stream, result)
+        )
+        _h3_loop(udp, from, inbox, state, ids, gone, idle, settings, app)
+      }
+      Some(_H3Ready(pid, stream, channel)) -> {
+        let state = _h3_ready(state, pid, stream, channel)
+        _h3_loop(udp, from, inbox, state, ids, gone, idle, settings, app)
+      }
+      Some(_H3Consumed(stream, size)) -> {
+        let state = _h3_flush(
+          udp,
+          from,
+          _H3(
+            quic.consume(state.quic, stream, size),
+            state.h3,
+            state.bodies,
+            state.producers
+          )
+        )
+        _h3_loop(udp, from, inbox, state, ids, gone, idle, settings, app)
+      }
+      Some(_H3Answer(pid, stream, method, response)) -> {
+        let state = _h3_flush(
+          udp,
+          from,
+          _h3_answered(state, pid, stream, method, response)
+        )
+        _h3_loop(udp, from, inbox, state, ids, gone, idle, settings, app)
+      }
+      Some(_H3Open(pid, stream, method, source, reply)) -> {
+        let state = _h3_flush(
+          udp,
+          from,
+          _h3_open(state, pid, stream, method, source, reply)
+        )
+        _h3_loop(udp, from, inbox, state, ids, gone, idle, settings, app)
+      }
+      Some(_H3Exited(pid, reason)) -> match _h3_producer_of(state, pid) {
+        // A producer that failed without finishing: its stream is reset.
+        Some(stream) -> {
+          let state = _h3_flush(
+            udp,
+            from,
+            _h3_finished(state, pid, stream, Error(reason))
+          )
+          _h3_loop(udp, from, inbox, state, ids, gone, idle, settings, app)
+        }
+        None -> match reason {
+          "normal" -> _h3_loop(
+            udp,
+            from,
+            inbox,
+            state,
+            ids,
+            gone,
+            idle,
+            settings,
+            app
+          )
+          // The supervisor is stopping.
+          _ -> _h3_end(udp, from, state, ids, gone, "shutdown")
+        }
+      }
+    }
+  }
+}
+
+_h3_end(
+  udp: _Udp,
+  from: _Address,
+  state: _H3,
+  ids: List(BitArray),
+  gone: otp.Subject(_Routes),
+  reason: String
+) -> Nil {
+  _h3_cancel_all(state)
+  let _ = match quic.is_closed(state.quic) {
+    False -> {
+      let #(out, _) = quic.close(state.quic, 0, reason, _now())
+      _h3_send(udp, from, out)
+    }
+    True -> Nil
+  }
+  otp.send(gone, _Routes([], ids, None))
+}
+
+// The connection issued or retired connection IDs: tell the router.
+_h3_reroute(
+  c: quic.Connection,
+  ids: List(BitArray),
+  inbox: otp.Subject(_H3In),
+  gone: otp.Subject(_Routes)
+) -> List(BitArray) {
+  let current = quic.ids(c)
+  match current == ids {
+    True -> ids
+    False -> {
+      otp.send(
+        gone,
+        _Routes(
+          list.filter(current, fn(id: BitArray) { !list.contains(ids, id) }),
+          list.filter(ids, fn(id: BitArray) { !list.contains(current, id) }),
+          Some(inbox)
+        )
+      )
+      current
+    }
+  }
+}
+
+// Send what is ready, then let held producers go on if their streams have
+// drained.
+_h3_flush(udp: _Udp, from: _Address, state: _H3) -> _H3 {
+  let #(out, c) = quic.flush(state.quic, _now())
+  _h3_send(udp, from, out)
+  _h3_release(_H3(c, state.h3, state.bodies, state.producers))
+}
+
+_h3_send(udp: _Udp, to: _Address, datagrams: List(BitArray)) -> Nil {
+  loop datagram in datagrams {
+    let _ = _Datagrams.send(udp, to, datagram)
+  }
+}
+
+_h3_events(
+  state: _H3,
+  events: List(quic.Event),
+  inbox: otp.Subject(_H3In),
+  settings: Options,
+  app: Application
+) -> _H3 {
+  list.fold(events, state, fn(state: _H3, event: quic.Event) {
+    match event {
+      // The server's control stream. Requests that came in 0-RTT are
+      // already in the HTTP/3 state, which carries on.
+      quic.Connected -> {
+        let #(_, control) = http3.server()
+        _H3(
+          quic.send(state.quic, 3, control, False),
+          state.h3,
+          state.bodies,
+          state.producers
+        )
+      }
+      quic.Data(stream, data, fin) -> match http3.receive(
+        state.h3,
+        stream,
+        data,
+        fin
+      ) {
+        Error(problem) -> _H3(
+          quic.fail(state.quic, http3.error_code(problem.code), problem.message),
+          state.h3,
+          state.bodies,
+          state.producers
+        )
+        Ok(#(found, h3)) -> {
+          // QPACK acknowledgements for the client's encoder, and this
+          // end's encoder stream once the client's SETTINGS allow a table.
+          let #(instructions, h3) = http3.decoder_output(h3)
+          let q = match instructions {
+            <<>> -> state.quic
+            _ -> quic.send(
+              state.quic,
+              http3.decoder_stream(),
+              instructions,
+              False
+            )
+          }
+          let #(instructions, h3) = http3.encoder_output(h3)
+          let q = match instructions {
+            <<>> -> q
+            _ -> quic.send(q, http3.encoder_stream(), instructions, False)
+          }
+          let state = list.fold(
+            found,
+            _H3(q, h3, state.bodies, state.producers),
+            fn(state: _H3, event: http3.Event) {
+              _h3_request(state, event, inbox, settings, app)
+            }
+          )
+          // On a fed stream the window follows what the worker consumes;
+          // HTTP/3 framing around the body is consumed here.
+          match state.bodies.get(stream) {
+            Some(_Feed(_, _, _, _)) -> {
+              let payload = list.fold(
+                found,
+                0,
+                fn(total: Int, event: http3.Event) {
+                  match event {
+                    http3.Body(id, bytes, _) if id == stream -> total + bit_array.byte_size(
+                      bytes
+                    )
+                    _ -> total
+                  }
+                }
+              )
+              _H3(
+                quic.consume(
+                  state.quic,
+                  stream,
+                  bit_array.byte_size(data) - payload
+                ),
+                state.h3,
+                state.bodies,
+                state.producers
+              )
+            }
+            _ -> state
+          }
+        }
+      }
+      // The client gave up on its request: forget its body; a worker reading
+      // it learns of the failure.
+      quic.Reset(stream, _) -> {
+        let _ = _h3_feed(state, stream, _Failed("request stream reset"))
+        _H3(
+          state.quic,
+          http3.cancel(state.h3, stream),
+          state.bodies.delete(stream),
+          state.producers
+        )
+      }
+      // The client no longer reads the response: stop its producer.
+      quic.Stopped(stream, _) -> _h3_cancel(state, stream)
+      quic.Closed(_, _) -> state
+      quic.Migrated -> state
+    }
+  })
+}
+
+_h3_request(
+  state: _H3,
+  event: http3.Event,
+  inbox: otp.Subject(_H3In),
+  settings: Options,
+  app: Application
+) -> _H3 {
+  match event {
+    http3.Request(stream, fields, True) -> _h3_answer(
+      state,
+      stream,
+      fields,
+      <<>>,
+      inbox,
+      settings,
+      app
+    )
+    http3.Request(stream, fields, False) -> {
+      let #(request, method) = _h2_request(fields, <<>>)
+      match _is_websocket(fields) {
+        True -> _h3_worker(state, stream, inbox, -1, fn(owner, channel) {
+          _h3_websocket(
+            inbox,
+            owner,
+            stream,
+            request,
+            list.map(fields, fn(field: hpack.Field) {
+              #(field.name, field.value)
+            }),
+            channel,
+            settings,
+            app
+          )
+        })
+        False -> match match app.has_uploads() {
+          True -> app.upload(request)
+          False -> None
+        } {
+          Some(handler) -> _h3_worker(
+            state,
+            stream,
+            inbox,
+            settings.max_body,
+            fn(owner, channel) {
+              let reader = body.Reader(fn(wait) {
+                match otp.receive(channel, wait) {
+                  None -> Error("request body timed out")
+                  Some(_In(bytes)) -> {
+                    otp.send(
+                      inbox,
+                      _H3Consumed(stream, bit_array.byte_size(bytes))
+                    )
+                    Ok(Some(bytes))
+                  }
+                  Some(_Closed) -> Ok(None)
+                  Some(_Failed(reason)) -> Error(reason)
+                  Some(_) -> Error("unexpected request body input")
+                }
+              })
+              otp.send(
+                inbox,
+                _H3Answer(owner, stream, method, handler(request, reader))
+              )
+            }
+          )
+          None -> _H3(
+            state.quic,
+            state.h3,
+            state.bodies.insert(stream, _Gather(fields, [], 0)),
+            state.producers
+          )
+        }
+      }
+    }
+    http3.Body(stream, data, end) -> match state.bodies.get(stream) {
+      None -> state
+      Some(_Feed(channel, queued, size, limit)) -> {
+        let size = size + bit_array.byte_size(data)
+        match limit >= 0 && size > limit {
+          // An upload beyond max_body: its handler stops, the client is
+          // asked to stop sending, and the answer is 413.
+          True -> {
+            let state = _h3_drop_worker(state, stream)
+            _h3_reply(
+              _H3(
+                quic.stop(state.quic, stream, 0x100),
+                state.h3,
+                state.bodies.delete(stream),
+                state.producers
+              ),
+              stream,
+              "POST",
+              http.Response(413, [], <<>>)
+            )
+          }
+          False -> {
+            let state = _H3(
+              state.quic,
+              state.h3,
+              state.bodies.insert(stream, _Feed(channel, queued, size, limit)),
+              state.producers
+            )
+            let state = _h3_feed(state, stream, _In(data))
+            match end {
+              True -> _h3_feed(state, stream, _Closed())
+              False -> state
+            }
+          }
+        }
+      }
+      Some(_Gather(fields, chunks, size)) -> {
+        let chunks = [data, ..chunks]
+        let size = size + bit_array.byte_size(data)
+        match #(size > settings.max_body, end) {
+          // Too large: answered at once; the rest of the body is not read.
+          #(True, _) -> _h3_reply(
+            _H3(
+              quic.stop(state.quic, stream, 0x100),
+              state.h3,
+              state.bodies.delete(stream),
+              state.producers
+            ),
+            stream,
+            "POST",
+            http.Response(413, [], <<>>)
+          )
+          #(False, True) -> _h3_answer(
+            _H3(
+              state.quic,
+              state.h3,
+              state.bodies.delete(stream),
+              state.producers
+            ),
+            stream,
+            fields,
+            _whole(chunks),
+            inbox,
+            settings,
+            app
+          )
+          #(False, False) -> _H3(
+            state.quic,
+            state.h3,
+            state.bodies.insert(stream, _Gather(fields, chunks, size)),
+            state.producers
+          )
+        }
+      }
+    }
+    http3.StreamEnd(stream) -> match state.bodies.get(stream) {
+      Some(_Feed(_, _, _, _)) -> _h3_feed(state, stream, _Closed())
+      Some(_Gather(fields, chunks, _)) -> _h3_answer(
+        _H3(state.quic, state.h3, state.bodies.delete(stream), state.producers),
+        stream,
+        fields,
+        _whole(chunks),
+        inbox,
+        settings,
+        app
+      )
+      None -> state
+    }
+    http3.RequestTrailers(stream, _) -> match state.bodies.get(stream) {
+      Some(_Feed(_, _, _, _)) -> _h3_feed(state, stream, _Closed())
+      Some(_Gather(fields, chunks, _)) -> _h3_answer(
+        _H3(state.quic, state.h3, state.bodies.delete(stream), state.producers),
+        stream,
+        fields,
+        _whole(chunks),
+        inbox,
+        settings,
+        app
+      )
+      None -> state
+    }
+    _ -> state
+  }
+}
+
+// The same application as HTTP/1 and HTTP/2. Ordinary and upload routes run
+// here with the whole body; a streaming route sends its head at once and its
+// producer runs in a linked process, held back while more than 64 KiB waits
+// in QUIC for flow control or the congestion window.
+_h3_answer(
+  state: _H3,
+  stream: Int,
+  fields: List(hpack.Field),
+  body: BitArray,
+  inbox: otp.Subject(_H3In),
+  settings: Options,
+  app: Application
+) -> _H3 {
+  let #(request, method) = _h2_request(fields, body)
+  match app.stream(request) {
+    Some(source) -> _h3_stream(state, stream, method, source, inbox, settings)
+    None -> {
+      let response = match app.has_uploads() {
+        True -> match app.upload(request) {
+          Some(handler) -> _h1_upload_inline(
+            handler,
+            request.with_body(<<>>),
+            [body]
+          )
+          None -> app.handle(request)
+        }
+        False -> app.handle(request)
+      }
+      _h3_reply(state, stream, method, response)
+    }
+  }
+}
+
+// A response's HEADERS through the connection's QPACK encoder; what it
+// inserts goes out on the encoder stream.
+_h3_head(state: _H3, stream: Int, status: Int, headers: List(hpack.Field)) -> #(
+  BitArray,
+  _H3
+) {
+  let #(head, h3) = http3.respond_on(state.h3, stream, status, headers)
+  let #(instructions, h3) = http3.encoder_output(h3)
+  let q = match instructions {
+    <<>> -> state.quic
+    _ -> quic.send(state.quic, http3.encoder_stream(), instructions, False)
+  }
+  #(head, _H3(q, h3, state.bodies, state.producers))
+}
+
+_h3_reply(state: _H3, stream: Int, method: String, response: http.Response) -> _H3 {
+  let bodyless = response.status == 204 || response.status == 304
+  let #(bytes, state) = match _h2_fields(_dated(response.headers), []) {
+    Error(_) -> _h3_head(
+      state,
+      stream,
+      500,
+      [hpack.Field("content-length", "0", False)]
+    )
+    Ok(headers) -> {
+      let headers = match bodyless {
+        True -> headers
+        False -> [
+          hpack.Field(
+            "content-length",
+            int.to_string(bit_array.byte_size(response.body)),
+            False
+          ),
+          ..headers
+        ]
+      }
+      let #(head, state) = _h3_head(state, stream, response.status, headers)
+      match bodyless || method == "HEAD" || bit_array.is_empty(response.body) {
+        True -> #(head, state)
+        False -> #(<<head:bits, http3.data(response.body):bits>>, state)
+      }
+    }
+  }
+  _H3(
+    quic.send(state.quic, stream, bytes, True),
+    state.h3,
+    state.bodies,
+    state.producers
+  )
+}
+
+_h3_stream(
+  state: _H3,
+  stream: Int,
+  method: String,
+  source: body.Stream,
+  inbox: otp.Subject(_H3In),
+  settings: Options
+) -> _H3 {
+  // A small file is one response, not a producer.
+  let whole = match #(source.file(), source.status == 200) {
+    #(Some(#(path, size)), True) if size <= 131072 -> match body.read_file(path) {
+      Ok(bytes) if bit_array.byte_size(bytes) == size -> Some(bytes)
+      _ -> None
+    }
+    _ -> None
+  }
+  match #(whole, _stream_length(source)) {
+    #(Some(bytes), _) -> _h3_reply(
+      state,
+      stream,
+      method,
+      http.Response(source.status, source.headers, bytes)
+    )
+    #(None, Error(_)) -> _h3_reply(
+      state,
+      stream,
+      method,
+      http.Response(500, [], <<>>)
+    )
+    #(None, Ok(length)) -> {
+      let assert Ok(headers) = _h2_fields(_dated(source.headers), [])
+      let bodyless = source.status == 204 || source.status == 304
+      let headers = match length >= 0 && !bodyless {
+        True -> [
+          hpack.Field("content-length", int.to_string(length), False),
+          ..headers
+        ]
+        False -> headers
+      }
+      let #(head, state) = _h3_head(state, stream, source.status, headers)
+      match bodyless || method == "HEAD" {
+        True -> _H3(
+          quic.send(state.quic, stream, head, True),
+          state.h3,
+          state.bodies,
+          state.producers
+        )
+        False -> {
+          let timeout = settings.request_timeout
+          let pid = otp.spawn_link(fn() {
+            let owner = otp.me()
+            otp.send(
+              inbox,
+              _H3Finished(
+                owner,
+                stream,
+                source.run(_h3_output(inbox, owner, stream, timeout))
+              )
+            )
+          })
+          _H3(
+            quic.send(state.quic, stream, head, False),
+            state.h3,
+            state.bodies,
+            state.producers.insert(stream, _H3Producer(pid, length, 0, None))
+          )
+        }
+      }
+    }
+  }
+}
+
+// A producer's output: each chunk goes to the connection, which replies at
+// once or when the stream has drained.
+_h3_output(inbox: otp.Subject(_H3In), owner: Pid, stream: Int, timeout: Int) -> body.Output {
+  let reply: otp.Subject(Result(Nil, String)) = otp.new_subject()
+  body.Output(fn(bytes) {
+    match otp.me() == owner {
+      False -> Error("stream output belongs to its handler")
+      True -> {
+        otp.send(inbox, _H3Chunk(owner, stream, bytes, reply))
+        match otp.receive(reply, timeout) {
+          Some(result) -> result
+          None -> Error("stream write timed out")
+        }
+      }
+    }
+  })
+}
+
+// A worker for a stream whose request body it reads as it arrives: linked,
+// registered as the stream's producer (its failure resets the stream), with
+// the stream's window following what it consumes.
+_h3_worker(
+  state: _H3,
+  stream: Int,
+  inbox: otp.Subject(_H3In),
+  limit: Int,
+  work: fn(Pid, otp.Subject(_Item)) -> Nil
+) -> _H3 {
+  let pid = otp.spawn_link(fn() {
+    let channel: otp.Subject(_Item) = otp.new_subject()
+    let owner = otp.me()
+    otp.send(inbox, _H3Ready(owner, stream, channel))
+    work(owner, channel)
+  })
+  _H3(
+    quic.manual(state.quic, stream),
+    state.h3,
+    state.bodies.insert(stream, _Feed(None, [], 0, limit)),
+    state.producers.insert(stream, _H3Producer(pid, -1, 0, None))
+  )
+}
+
+// Stop a stream's worker without hearing its exit; the stream stays open
+// for the caller to answer or reset.
+_h3_drop_worker(state: _H3, stream: Int) -> _H3 {
+  match state.producers.get(stream) {
+    Some(producer) -> {
+      otp.unlink(producer.pid)
+      otp.kill(producer.pid)
+      _H3(state.quic, state.h3, state.bodies, state.producers.delete(stream))
+    }
+    None -> state
+  }
+}
+
+// WebSocket over HTTP/3 (RFC 9220): the same conversation as over HTTP/2,
+// reading the stream's DATA from its channel and writing through a producer.
+_h3_websocket(
+  inbox: otp.Subject(_H3In),
+  owner: Pid,
+  stream: Int,
+  request: http.Request,
+  fields: List(#(String, String)),
+  channel: otp.Subject(_Item),
+  settings: Options,
+  app: Application
+) -> Nil {
+  match app.websocket(request) {
+    None -> otp.send(
+      inbox,
+      _H3Answer(owner, stream, "CONNECT", http.text(404, "Not found"))
+    )
+    Some(route) -> {
+      let read = fn(wait) {
+        match otp.receive(channel, wait) {
+          None -> Error("timeout")
+          Some(_In(bytes)) -> {
+            otp.send(inbox, _H3Consumed(stream, bit_array.byte_size(bytes)))
+            Ok(upgrade.Input(bytes))
+          }
+          Some(_Push(frame)) -> Ok(upgrade.Pushed(frame))
+          Some(_Closed) -> Error("closed")
+          Some(_Failed(reason)) -> Error(reason)
+        }
+      }
+      let _ = match route.opened() {
+        Some(open) -> Some(otp.spawn_link(fn() {
+          open(upgrade.pusher(fn(frame) {
+            match otp.is_alive(owner) {
+              True -> {
+                otp.send(channel, _Push(frame))
+                Ok(Nil)
+              }
+              False -> Error("closed")
+            }
+          }))
+        }))
+        None -> None
+      }
+      match upgrade.connect_stream(
+        fields,
+        route,
+        read,
+        settings.max_body,
+        settings.request_timeout
+      ) {
+        Error(_) -> otp.send(
+          inbox,
+          _H3Answer(
+            owner,
+            stream,
+            "CONNECT",
+            http.text(400, "Invalid WebSocket request")
+          )
+        )
+        Ok(source) -> {
+          let go: otp.Subject(Bool) = otp.new_subject()
+          otp.send(inbox, _H3Open(owner, stream, "CONNECT", source, go))
+          match otp.receive(go, settings.request_timeout) {
+            Some(True) -> otp.send(
+              inbox,
+              _H3Finished(
+                owner,
+                stream,
+                source.run(
+                  _h3_output(inbox, owner, stream, settings.request_timeout)
+                )
+              )
+            )
+            _ -> Nil
+          }
+        }
+      }
+    }
+  }
+}
+
+// Hand an item to a fed stream's worker, or queue it until it is ready.
+_h3_feed(state: _H3, stream: Int, item: _Item) -> _H3 {
+  match state.bodies.get(stream) {
+    Some(_Feed(Some(channel), _, _, _)) -> {
+      otp.send(channel, item)
+      state
+    }
+    Some(_Feed(None, queued, size, limit)) -> _H3(
+      state.quic,
+      state.h3,
+      state.bodies.insert(stream, _Feed(None, [item, ..queued], size, limit)),
+      state.producers
+    )
+    _ -> state
+  }
+}
+
+_h3_ready(state: _H3, pid: Pid, stream: Int, channel: otp.Subject(_Item)) -> _H3 {
+  match #(state.bodies.get(stream), state.producers.get(stream)) {
+    #(Some(_Feed(None, queued, size, limit)), Some(producer)) if producer.pid == pid -> {
+      loop item in list.reverse(queued) {
+        otp.send(channel, item)
+      }
+      _H3(
+        state.quic,
+        state.h3,
+        state.bodies.insert(stream, _Feed(Some(channel), [], size, limit)),
+        state.producers
+      )
+    }
+    _ -> state
+  }
+}
+
+// A worker answered whole. A body still arriving is no longer wanted.
+_h3_answered(
+  state: _H3,
+  pid: Pid,
+  stream: Int,
+  method: String,
+  response: http.Response
+) -> _H3 {
+  match state.producers.get(stream) {
+    Some(producer) if producer.pid == pid -> {
+      let c = match state.bodies.has_key(stream) {
+        True -> quic.stop(state.quic, stream, 0x100)
+        False -> state.quic
+      }
+      _h3_reply(
+        _H3(
+          c,
+          state.h3,
+          state.bodies.delete(stream),
+          state.producers.delete(stream)
+        ),
+        stream,
+        method,
+        response
+      )
+    }
+    _ -> state
+  }
+}
+
+// A worker's streamed response: send its head and let its producer run.
+_h3_open(
+  state: _H3,
+  pid: Pid,
+  stream: Int,
+  method: String,
+  source: body.Stream,
+  reply: otp.Subject(Bool)
+) -> _H3 {
+  match state.producers.get(stream) {
+    Some(producer) if producer.pid == pid -> match _stream_length(source) {
+      Error(_) -> {
+        otp.send(reply, False)
+        _h3_reply(
+          _H3(
+            state.quic,
+            state.h3,
+            state.bodies,
+            state.producers.delete(stream)
+          ),
+          stream,
+          method,
+          http.Response(500, [], <<>>)
+        )
+      }
+      Ok(length) -> {
+        let assert Ok(headers) = _h2_fields(_dated(source.headers), [])
+        let headers = match length >= 0 {
+          True -> [
+            hpack.Field("content-length", int.to_string(length), False),
+            ..headers
+          ]
+          False -> headers
+        }
+        otp.send(reply, True)
+        let #(head, state) = _h3_head(state, stream, source.status, headers)
+        _H3(
+          quic.send(state.quic, stream, head, False),
+          state.h3,
+          state.bodies,
+          state.producers.insert(stream, _H3Producer(pid, length, 0, None))
+        )
+      }
+    }
+    _ -> {
+      otp.send(reply, False)
+      state
+    }
+  }
+}
+
+_h3_chunk(
+  state: _H3,
+  pid: Pid,
+  stream: Int,
+  bytes: BitArray,
+  reply: otp.Subject(Result(Nil, String))
+) -> _H3 {
+  match state.producers.get(stream) {
+    Some(producer) if producer.pid == pid -> {
+      let written = producer.written + bit_array.byte_size(bytes)
+      match producer.expected >= 0 && written > producer.expected {
+        True -> {
+          otp.send(reply, Error("stream wrote more than its content-length"))
+          state
+        }
+        False -> {
+          let c = match bytes {
+            <<>> -> state.quic
+            _ -> quic.send(state.quic, stream, http3.data(bytes), False)
+          }
+          // Go on at once while little waits; otherwise wait for the stream
+          // to drain (`_h3_release`).
+          let waiting = match quic.pending(c, stream) < 65536 {
+            True -> {
+              otp.send(reply, Ok(Nil))
+              None
+            }
+            False -> Some(reply)
+          }
+          _H3(
+            c,
+            state.h3,
+            state.bodies,
+            state.producers.insert(
+              stream,
+              _H3Producer(pid, producer.expected, written, waiting)
+            )
+          )
+        }
+      }
+    }
+    _ -> {
+      otp.send(reply, Error("stream is no longer open"))
+      state
+    }
+  }
+}
+
+_h3_release(state: _H3) -> _H3 {
+  state.producers.fold(
+    state,
+    fn(state: _H3, stream: Int, producer: _H3Producer) {
+      match producer.waiting {
+        Some(reply) if quic.pending(state.quic, stream) < 65536 -> {
+          otp.send(reply, Ok(Nil))
+          _H3(
+            state.quic,
+            state.h3,
+            state.bodies,
+            state.producers.insert(
+              stream,
+              _H3Producer(
+                producer.pid,
+                producer.expected,
+                producer.written,
+                None
+              )
+            )
+          )
+        }
+        _ -> state
+      }
+    }
+  )
+}
+
+// A producer ended: the stream ends with it when it succeeded and wrote what
+// it announced; otherwise the stream is reset (H3_INTERNAL_ERROR).
+_h3_finished(state: _H3, pid: Pid, stream: Int, result: Result(Nil, String)) -> _H3 {
+  match state.producers.get(stream) {
+    Some(producer) if producer.pid == pid -> {
+      let producers = state.producers.delete(stream)
+      let _ = _h3_feed(state, stream, _Failed("the response ended"))
+      let state = _H3(
+        state.quic,
+        state.h3,
+        state.bodies.delete(stream),
+        state.producers
+      )
+      let complete = producer.expected < 0 || producer.written == producer.expected
+      let c = match #(result, complete) {
+        #(Ok(_), True) -> quic.send(state.quic, stream, <<>>, True)
+        _ -> quic.send(
+          quic.reset(state.quic, stream, 0x102),
+          stream,
+          <<>>,
+          True
+        )
+      }
+      _H3(c, state.h3, state.bodies, producers)
+    }
+    _ -> state
+  }
+}
+
+_h3_producer_of(state: _H3, pid: Pid) -> Option(Int) {
+  list.find_map(state.producers.to_list(), fn(entry: #(Int, _H3Producer)) {
+    match entry.1.pid == pid {
+      True -> Some(entry.0)
+      False -> None
+    }
+  })
+}
+
+// Stop a stream's producer without hearing its exit, and forget the stream.
+_h3_cancel(state: _H3, stream: Int) -> _H3 {
+  match state.producers.get(stream) {
+    Some(producer) -> {
+      otp.unlink(producer.pid)
+      otp.kill(producer.pid)
+      _H3(
+        quic.send(state.quic, stream, <<>>, True),
+        state.h3,
+        state.bodies.delete(stream),
+        state.producers.delete(stream)
+      )
+    }
+    None -> _H3(
+      quic.send(state.quic, stream, <<>>, True),
+      state.h3,
+      state.bodies.delete(stream),
+      state.producers
+    )
+  }
+}
+
+_h3_cancel_all(state: _H3) -> Nil {
+  state.producers.each(fn(_: Int, producer: _H3Producer) {
+    otp.unlink(producer.pid)
+    otp.kill(producer.pid)
+  })
+}
+
+// A body gathered newest first, as one binary. A body that came in one
+// piece is that piece, not a copy of it.
+_whole(reversed: List(BitArray)) -> BitArray {
+  match reversed {
+    [] -> <<>>
+    [one] -> one
+    _ -> bit_array.concat(list.reverse(reversed))
+  }
+}
+
+_now() -> Int {
+  socket.now()
+}

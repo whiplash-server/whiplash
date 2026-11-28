@@ -1,0 +1,412 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//// QPACK against RFC 9204's Appendix B. The QIFs of
+//// github.com/qpackers/qifs are the next corpus to vendor, once the
+//// dynamic table is independently checked.
+
+module qpack_test
+
+import poke/should
+import pooka/bit_array
+import whiplash/hpack.{Field}
+import pooka/int
+import pooka/list
+import whiplash/qpack.{
+  Blocked, Duplicate, Fields, InsertCountIncrement, InsertWithLiteralName,
+  InsertWithNameReference, SectionAcknowledgement, SetCapacity,
+  StreamCancellation
+}
+import pooka/string
+
+_hex(digits: String) -> BitArray {
+  _hex_pairs(string.graphemes(string.replace(digits, " ", "")), [])
+}
+
+_hex_pairs(rest: List(String), acc: List(BitArray)) -> BitArray {
+  match rest {
+    [high, low, ..more] -> {
+      let byte = should.be_ok(int.parse_base(high + low, 16))
+      _hex_pairs(more, list.prepend(acc, <<byte:8>>))
+    }
+    _ -> bit_array.concat(list.reverse(acc))
+  }
+}
+
+_field(name: String, value: String) -> Field {
+  Field(name, value, False)
+}
+
+// --- the static table (Appendix A) ------------------------------------------------------
+
+test "the static table has 99 entries, from 0" {
+  should.equal(qpack.static_entry(0), Some(#(":authority", "")))
+  should.equal(qpack.static_entry(1), Some(#(":path", "/")))
+  should.equal(qpack.static_entry(17), Some(#(":method", "GET")))
+  should.equal(qpack.static_entry(98), Some(#("x-frame-options", "sameorigin")))
+  should.equal(qpack.static_entry(99), None)
+}
+
+// --- Appendix B ------------------------------------------------------------------------------
+
+test "B.1 a literal field line with a static name reference" {
+  let section = _hex("0000 510b 2f69 6e64 6578 2e68 746d 6c")
+  let #(decoded, acknowledgements) = should.be_ok(
+    qpack.decode_section(qpack.decoder(0, 0), 0, section)
+  )
+  should.equal(decoded, Fields([_field(":path", "/index.html")]))
+  should.equal(acknowledgements, [])
+}
+
+test "B.1 a server's static-only encoding is the same bytes" {
+  should.equal(
+    qpack.encode_static([_field(":path", "/index.html")]),
+    _hex("0000 510b 2f69 6e64 6578 2e68 746d 6c")
+  )
+}
+
+test "B.2 encoder instructions fill the dynamic table" {
+  let stream = _hex(
+    "3fbd01 c00f 7777 772e 6578 616d 706c 652e 636f 6d c10c 2f73 616d 706c 652f 7061 7468"
+  )
+  let #(decoder, rest) = should.be_ok(
+    qpack.receive_instructions(qpack.decoder(220, 1), stream)
+  )
+  should.equal(rest, <<>>)
+  should.equal(decoder.capacity, 220)
+  should.equal(decoder.insert_count, 2)
+  should.equal(decoder.size, 106)
+}
+
+test "B.2 a section referencing the new entries, and its acknowledgement" {
+  let stream = _hex(
+    "3fbd01 c00f 7777 772e 6578 616d 706c 652e 636f 6d c10c 2f73 616d 706c 652f 7061 7468"
+  )
+  let #(decoder, _) = should.be_ok(
+    qpack.receive_instructions(qpack.decoder(220, 1), stream)
+  )
+  let #(decoded, acknowledgements) = should.be_ok(
+    qpack.decode_section(decoder, 4, _hex("0381 10 11"))
+  )
+  should.equal(
+    decoded,
+    Fields(
+      [_field(":authority", "www.example.com"), _field(":path", "/sample/path")]
+    )
+  )
+  should.equal(acknowledgements, [SectionAcknowledgement(4)])
+  should.equal(
+    qpack.encode_acknowledgement(SectionAcknowledgement(4)),
+    _hex("84")
+  )
+}
+
+test "B.2 a section that arrives before its insertions is blocked" {
+  let #(decoded, _) = should.be_ok(
+    qpack.decode_section(qpack.decoder(220, 1), 4, _hex("0381 10 11"))
+  )
+  should.equal(decoded, Blocked(2))
+}
+
+test "B.3 and B.4 instructions as bytes" {
+  should.equal(
+    qpack.encode_instruction(
+      InsertWithLiteralName("custom-key", "custom-value")
+    ),
+    _hex("4a63 7573 746f 6d2d 6b65 790c 6375 7374 6f6d 2d76 616c 7565")
+  )
+  should.equal(
+    qpack.encode_acknowledgement(InsertCountIncrement(1)),
+    _hex("01")
+  )
+  should.equal(qpack.encode_instruction(Duplicate(2)), _hex("02"))
+  should.equal(qpack.encode_acknowledgement(StreamCancellation(8)), _hex("48"))
+}
+
+test "B.2 and B.5 instructions as bytes" {
+  should.equal(qpack.encode_instruction(SetCapacity(220)), _hex("3fbd01"))
+  should.equal(
+    qpack.encode_instruction(
+      InsertWithNameReference(True, 0, "www.example.com")
+    ),
+    _hex("c00f 7777 772e 6578 616d 706c 652e 636f 6d")
+  )
+  should.equal(
+    qpack.encode_instruction(InsertWithNameReference(False, 1, "custom-value2")),
+    _hex("810d 6375 7374 6f6d 2d76 616c 7565 32")
+  )
+}
+
+// --- errors (section 2.2 and 4.5.1) -------------------------------------------------------------
+
+test "Required Insert Count decoding, and the values that are invalid" {
+  // MaxEntries = 220 / 32 = 6, so FullRange = 12.
+  should.equal(qpack.decode_required_insert_count(0, 6, 0), Ok(0))
+  should.equal(qpack.decode_required_insert_count(3, 6, 2), Ok(2))
+  should.be_error(qpack.decode_required_insert_count(13, 6, 0))
+}
+
+test "a dynamic reference with no dynamic table is QPACK_DECOMPRESSION_FAILED" {
+  let problem = should.be_error(
+    qpack.decode_section(qpack.decoder(0, 0), 0, _hex("0381 10"))
+  )
+  should.equal(problem.code, 0x200)
+}
+
+test "a capacity above the maximum is QPACK_ENCODER_STREAM_ERROR" {
+  let problem = should.be_error(
+    qpack.receive_instructions(qpack.decoder(100, 0), _hex("3fbd01"))
+  )
+  should.equal(problem.code, 0x201)
+}
+
+test "every encoder-stream split applies only complete instructions" {
+  let instructions = [
+    SetCapacity(220),
+    InsertWithLiteralName("x-one", "one"),
+    InsertWithNameReference(False, 0, "two"),
+    Duplicate(1)
+  ]
+  let bytes = bit_array.concat(list.map(instructions, qpack.encode_instruction))
+  let #(expected, _) = should.be_ok(
+    qpack.receive_instructions(qpack.decoder(220, 1), bytes)
+  )
+  loop size in list.range(0, bit_array.byte_size(bytes) + 1) {
+    let assert <<first:size(size)-bytes, rest:bytes>> = bytes
+    let #(decoder, pending) = should.be_ok(
+      qpack.receive_instructions(qpack.decoder(220, 1), first)
+    )
+    let #(decoder, pending) = should.be_ok(
+      qpack.receive_instructions(decoder, <<pending:bits, rest:bits>>)
+    )
+    should.equal(pending, <<>>)
+    should.equal(decoder, expected)
+  }
+}
+
+test "all static entries encode and decode, including never-index fields" {
+  loop index in list.range(0, 99) {
+    let assert Some(#(name, value)) = qpack.static_entry(index)
+    loop never in [False, True] {
+      let fields = [Field(name, value, never)]
+      should.equal(
+        qpack.decode_section(
+          qpack.decoder(0, 0),
+          0,
+          qpack.encode_static(fields)
+        ),
+        Ok(#(Fields(fields), []))
+      )
+    }
+  }
+}
+
+test "literal names and values preserve never-index flags" {
+  let fields = [Field("x-new", "one", False), Field("x-secret", "two", True)]
+  should.equal(
+    qpack.encode_static(fields),
+    <<0, 0, 0x25, "x-new":utf8, 3, "one":utf8, 0x37, 1, "x-secret":utf8, 3, "two":utf8>>
+  )
+  should.equal(
+    qpack.decode_section(qpack.decoder(0, 0), 0, qpack.encode_static(fields)),
+    Ok(#(Fields(fields), []))
+  )
+}
+
+test "capacity reduction evicts oldest entries and a duplicate copies before eviction" {
+  let bytes = bit_array.concat(
+    list.map(
+      [
+        SetCapacity(80),
+        InsertWithLiteralName("x", "one"),
+        InsertWithLiteralName("x", "two"),
+        Duplicate(1)
+      ],
+      qpack.encode_instruction
+    )
+  )
+  let #(decoder, _) = should.be_ok(
+    qpack.receive_instructions(qpack.decoder(80, 1), bytes)
+  )
+  should.equal(
+    list.map(decoder.entries, fn(entry) {
+      #(entry.name, entry.value)
+    }),
+    [#("x", "one"), #("x", "two")]
+  )
+  should.equal(decoder.insert_count, 3)
+  let #(decoder, _) = should.be_ok(
+    qpack.receive_instructions(
+      decoder,
+      qpack.encode_instruction(SetCapacity(36))
+    )
+  )
+  should.equal(
+    list.map(decoder.entries, fn(entry) {
+      #(entry.name, entry.value)
+    }),
+    [#("x", "one")]
+  )
+  should.equal(decoder.size, 36)
+}
+
+test "oversized insertions and unavailable instruction references are encoder errors" {
+  loop instruction in [
+    InsertWithLiteralName("x", "too large"),
+    Duplicate(0),
+    InsertWithNameReference(True, 99, "x"),
+    InsertWithNameReference(False, 0, "x")
+  ] {
+    let bytes = bit_array.concat(
+      [
+        qpack.encode_instruction(SetCapacity(34)),
+        qpack.encode_instruction(instruction)
+      ]
+    )
+    should.equal(
+      should.be_error(qpack.receive_instructions(qpack.decoder(34, 0), bytes)).code,
+      0x201
+    )
+  }
+}
+
+test "unavailable field references, invalid Huffman and truncated fields are decompression errors" {
+  loop bytes in [
+    <<>>,
+    <<0>>,
+    <<0, 0, 0xff>>,
+    <<0, 0, 0xff, 36>>,
+    <<0, 0, 0x51, 0x81, 0xff>>,
+    <<0, 0, 0x51, 2, 65>>,
+    <<0, 0x80>>
+  ] {
+    should.equal(
+      should.be_error(qpack.decode_section(qpack.decoder(0, 0), 0, bytes)).code,
+      0x200
+    )
+  }
+}
+
+test "Required Insert Count wraps at the full range" {
+  should.equal(qpack.decode_required_insert_count(4, 3, 10), Ok(9))
+  should.equal(qpack.decode_required_insert_count(1, 3, 10), Ok(12))
+  loop count in [1, 7, 100] {
+    should.equal(
+      should.be_error(qpack.decode_required_insert_count(count, 0, 0)).code,
+      0x200
+    )
+  }
+}
+
+test "decoder-stream instructions retain fragmented stream IDs and reject zero increments" {
+  let instructions: List(qpack.Acknowledgement) = [
+    SectionAcknowledgement(4611686018427387903),
+    StreamCancellation(12345),
+    InsertCountIncrement(10)
+  ]
+  let bytes = bit_array.concat(
+    list.map(instructions, qpack.encode_acknowledgement)
+  )
+  loop size in list.range(0, bit_array.byte_size(bytes) + 1) {
+    let assert <<first:size(size)-bytes, rest:bytes>> = bytes
+    let #(before, pending) = should.be_ok(qpack.decode_acknowledgements(first))
+    let #(after, pending) = should.be_ok(
+      qpack.decode_acknowledgements(<<pending:bits, rest:bits>>)
+    )
+    should.equal(list.concat(before, after), instructions)
+    should.equal(pending, <<>>)
+  }
+  should.equal(
+    should.be_error(qpack.decode_acknowledgements(<<0>>)).code,
+    0x202
+  )
+}
+
+test "dynamic entry size uses original field octets, including name references and duplicates" {
+  let #(decoder, _) = should.be_ok(
+    qpack.receive_instructions(
+      qpack.decoder(34, 1),
+      <<0x3f, 3, 0x41, 120, 1, 0xe9>>
+    )
+  )
+  should.equal(decoder.size, 34)
+  let #(decoded, _) = should.be_ok(
+    qpack.decode_section(decoder, 0, <<2, 0, 0x80>>)
+  )
+  should.equal(decoded, Fields([Field("x", "é", False)]))
+  let #(decoder, _) = should.be_ok(
+    qpack.receive_instructions(decoder, <<0x80, 1, 0xe9>>)
+  )
+  should.equal(decoder.size, 34)
+  let #(decoder, _) = should.be_ok(qpack.receive_instructions(decoder, <<0>>))
+  should.equal(decoder.size, 34)
+  should.equal(decoder.insert_count, 3)
+}
+
+// --- the encoder's dynamic table --------------------------------------------------------
+
+_response() -> List(Field) {
+  [
+    Field(":status", "200", False),
+    Field("server", "whiplash", False),
+    Field("date", "Wed, 26 Nov 2026 17:00:00 GMT", False)
+  ]
+}
+
+// A decoder fed the encoder's instructions decodes the section to `fields`.
+_decodes(decoder: qpack.Decoder, instructions: BitArray, section: BitArray) -> qpack.Decoder {
+  let #(decoder, _) = should.be_ok(
+    qpack.receive_instructions(decoder, instructions)
+  )
+  let #(decoded, _) = should.be_ok(qpack.decode_section(decoder, 0, section))
+  should.equal(decoded, qpack.Fields(_response()))
+  decoder
+}
+
+test "the encoder inserts what repeats and references it once acknowledged" {
+  let #(encoder, capacity) = qpack.use_capacity(qpack.encoder(), 4096)
+  should.equal(capacity, qpack.encode_instruction(qpack.SetCapacity(4096)))
+  // First response: literals, and `server` inserted (not the date).
+  let #(section, inserted, encoder) = qpack.encode_section(
+    encoder,
+    0,
+    _response()
+  )
+  let assert <<0, 0, _:bits>> = section
+  should.equal(
+    inserted,
+    qpack.encode_instruction(
+      qpack.InsertWithNameReference(True, 92, "whiplash")
+    )
+  )
+  let decoder = _decodes(
+    qpack.decoder(4096, 16),
+    <<capacity:bits, inserted:bits>>,
+    section
+  )
+  // Not yet acknowledged: still a literal, and nothing inserted again.
+  let #(again, more, encoder) = qpack.encode_section(encoder, 4, _response())
+  let assert <<0, 0, _:bits>> = again
+  should.equal(more, <<>>)
+  // Acknowledged: one indexed line, Required Insert Count 1.
+  let encoder = should.be_ok(
+    qpack.acknowledge(encoder, [qpack.InsertCountIncrement(1)])
+  )
+  let #(indexed, _, encoder) = qpack.encode_section(encoder, 8, _response())
+  let assert <<2, 0, _:bits>> = indexed
+  should.be_true(bit_array.byte_size(indexed) < bit_array.byte_size(section))
+  let _ = _decodes(decoder, <<>>, indexed)
+  // Stream 8's section is settled once; a second acknowledgement is an error.
+  let encoder = should.be_ok(
+    qpack.acknowledge(encoder, [qpack.SectionAcknowledgement(8)])
+  )
+  should.be_error(qpack.acknowledge(encoder, [qpack.SectionAcknowledgement(8)]))
+  should.be_error(qpack.acknowledge(encoder, [qpack.InsertCountIncrement(1)]))
+}
+
+test "without a table from the peer the encoder stays static" {
+  let #(encoder, instruction) = qpack.use_capacity(qpack.encoder(), 0)
+  should.equal(instruction, <<>>)
+  let #(section, inserted, _) = qpack.encode_section(encoder, 0, _response())
+  should.equal(inserted, <<>>)
+  should.equal(section, qpack.encode_static(_response()))
+}

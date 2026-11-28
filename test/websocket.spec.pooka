@@ -1,0 +1,642 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//// WebSocket against RFC 6455, 7692 and 8441. The Autobahn TestSuite runs
+//// against a running server rather than here.
+
+module websocket_test
+
+import poke/should
+import pooka/bit_array
+import pooka/list as pooka_list
+import whiplash/websocket.{
+  BinaryMessage, CloseMessage, Deflate, Frame, PingMessage, TextMessage
+}
+
+_server() -> websocket.Reader {
+  websocket.reader(websocket.Role.Server, 1048576)
+}
+
+_client() -> websocket.Reader {
+  websocket.reader(websocket.Role.Client, 1048576)
+}
+
+// --- the handshake (section 4, section 1.3) ---------------------------------------------
+
+test "the accept key of RFC 6455's example" {
+  should.equal(
+    websocket.accept_key("dGhlIHNhbXBsZSBub25jZQ=="),
+    "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
+  )
+}
+
+test "an upgrade request is checked" {
+  let headers = [
+    #("host", "server.example.com"),
+    #("upgrade", "websocket"),
+    #("connection", "Upgrade"),
+    #("sec-websocket-key", "dGhlIHNhbXBsZSBub25jZQ=="),
+    #("sec-websocket-version", "13"),
+    #("sec-websocket-protocol", "chat, superchat")
+  ]
+  let upgrade = should.be_ok(websocket.check_upgrade("GET", headers))
+  should.equal(upgrade.key, "dGhlIHNhbXBsZSBub25jZQ==")
+  should.equal(upgrade.protocols, ["chat", "superchat"])
+}
+
+test "upgrades with the wrong method, version or key are refused" {
+  let good = [
+    #("host", "x"),
+    #("upgrade", "websocket"),
+    #("connection", "Upgrade"),
+    #("sec-websocket-key", "dGhlIHNhbXBsZSBub25jZQ=="),
+    #("sec-websocket-version", "13")
+  ]
+  should.be_error(websocket.check_upgrade("POST", good))
+  should.be_error(websocket.check_upgrade("GET", [
+    #("host", "x"),
+    #("upgrade", "websocket"),
+    #("connection", "Upgrade"),
+    #("sec-websocket-key", "dGhlIHNhbXBsZSBub25jZQ=="),
+    #("sec-websocket-version", "8")
+  ]))
+  should.be_error(websocket.check_upgrade("GET", [
+    #("host", "x"),
+    #("upgrade", "websocket"),
+    #("connection", "Upgrade"),
+    #("sec-websocket-key", "short"),
+    #("sec-websocket-version", "13")
+  ]))
+}
+
+test "RFC 8441: an extended CONNECT with :protocol websocket" {
+  let upgrade = should.be_ok(websocket.check_connect([
+    #(":method", "CONNECT"),
+    #(":protocol", "websocket"),
+    #(":scheme", "https"),
+    #(":path", "/chat"),
+    #(":authority", "server.example.com"),
+    #("sec-websocket-version", "13")
+  ]))
+  should.equal(upgrade.key, "")
+  should.be_error(websocket.check_connect([
+    #(":method", "CONNECT"),
+    #(":authority", "server.example.com")
+  ]))
+}
+
+// --- framing (section 5.7, the examples) --------------------------------------------------
+
+test "a single-frame unmasked text message" {
+  should.equal(websocket.text("Hello"), <<0x81, 0x05, "Hello":utf8>>)
+  let #(messages, _) = should.be_ok(
+    websocket.feed(_client(), <<0x81, 0x05, "Hello":utf8>>)
+  )
+  should.equal(messages, [TextMessage("Hello")])
+}
+
+test "a single-frame masked text message" {
+  let bytes = <<0x81, 0x85, 0x37, 0xfa, 0x21, 0x3d, 0x7f, 0x9f, 0x4d, 0x51, 0x58>>
+  let #(messages, _) = should.be_ok(websocket.feed(_server(), bytes))
+  should.equal(messages, [TextMessage("Hello")])
+  should.equal(
+    websocket.encode_frame(
+      Frame(True, False, websocket.Opcode.Text, <<"Hello":utf8>>),
+      Some(<<0x37, 0xfa, 0x21, 0x3d>>)
+    ),
+    bytes
+  )
+}
+
+test "a fragmented unmasked text message" {
+  let bytes = <<0x01, 0x03, "Hel":utf8, 0x80, 0x02, "lo":utf8>>
+  let #(messages, _) = should.be_ok(websocket.feed(_client(), bytes))
+  should.equal(messages, [TextMessage("Hello")])
+}
+
+test "masked ping and unmasked pong" {
+  let ping = <<0x89, 0x85, 0x37, 0xfa, 0x21, 0x3d, 0x7f, 0x9f, 0x4d, 0x51, 0x58>>
+  let #(messages, _) = should.be_ok(websocket.feed(_server(), ping))
+  should.equal(messages, [PingMessage(<<"Hello":utf8>>)])
+  should.equal(
+    websocket.encode_frame(
+      Frame(True, False, websocket.Opcode.Pong, <<"Hello":utf8>>),
+      None
+    ),
+    <<0x8a, 0x05, "Hello":utf8>>
+  )
+}
+
+test "256 bytes take a 16-bit length, 64 KiB a 64-bit one" {
+  let small = websocket.binary(<<0:size(2048)>>)
+  let assert <<0x82, 0x7e, 0x01, 0x00, _:bits>> = small
+  let big = websocket.binary(<<0:size(524288)>>)
+  let assert <<0x82, 0x7f, 0, 0, 0, 0, 0, 0x01, 0x00, 0x00, _:bits>> = big
+}
+
+test "a control frame between fragments is delivered at once" {
+  let bytes = <<0x01, 0x03, "Hel":utf8, 0x89, 0x00, 0x80, 0x02, "lo":utf8>>
+  let #(messages, _) = should.be_ok(websocket.feed(_client(), bytes))
+  should.equal(messages, [PingMessage(<<>>), TextMessage("Hello")])
+}
+
+test "binary messages and close frames" {
+  let #(messages, _) = should.be_ok(
+    websocket.feed(
+      _client(),
+      <<0x82, 0x02, 1, 2, 0x88, 0x04, 0x03, 0xe8, "ok":utf8>>
+    )
+  )
+  should.equal(
+    messages,
+    [BinaryMessage(<<1, 2>>), CloseMessage(Some(1000), "ok")]
+  )
+  should.equal(
+    websocket.close(1000, "ok"),
+    <<0x88, 0x04, 0x03, 0xe8, "ok":utf8>>
+  )
+}
+
+// --- refusals (sections 5.1 to 5.5, 7.4, 8.1) --------------------------------------------
+
+test "a server refuses unmasked frames; a client refuses masked ones" {
+  should.equal(
+    should.be_error(websocket.feed(_server(), <<0x81, 0x05, "Hello":utf8>>)).code,
+    1002
+  )
+  should.be_error(
+    websocket.feed(
+      _client(),
+      <<0x81, 0x85, 0x37, 0xfa, 0x21, 0x3d, 0x7f, 0x9f, 0x4d, 0x51, 0x58>>
+    )
+  )
+}
+
+test "reserved bits, reserved opcodes and fragmented control frames are refused" {
+  should.be_error(websocket.feed(_client(), <<0xc1, 0x00>>))
+  should.be_error(websocket.feed(_client(), <<0x83, 0x00>>))
+  should.be_error(websocket.feed(_client(), <<0x09, 0x00>>))
+}
+
+test "control frames over 125 bytes are refused" {
+  should.be_error(
+    websocket.feed(_client(), <<0x89, 0x7e, 0x00, 0x7e, 0:size(1008)>>)
+  )
+}
+
+test "text that is not UTF-8 is refused with 1007" {
+  should.equal(
+    should.be_error(websocket.feed(_client(), <<0x81, 0x02, 0xc3, 0x28>>)).code,
+    1007
+  )
+}
+
+test "invalid close codes are refused" {
+  should.be_error(websocket.feed(_client(), <<0x88, 0x02, 0x03, 0xed>>))
+  should.be_error(websocket.feed(_client(), <<0x88, 0x01, 0x03>>))
+}
+
+test "a message over the limit is refused with 1009" {
+  let reader = websocket.reader(websocket.Role.Client, 4)
+  should.equal(
+    should.be_error(websocket.feed(reader, <<0x82, 0x05, 1, 2, 3, 4, 5>>)).code,
+    1009
+  )
+}
+
+// --- permessage-deflate (RFC 7692) -------------------------------------------------------
+
+test "RFC 7692 section 7.2.3.1: a compressed Hello" {
+  let deflate = Deflate(False, False, 15, 15)
+  let reader = websocket.with_deflate(_client(), deflate)
+  let #(messages, _) = should.be_ok(
+    websocket.feed(
+      reader,
+      <<0xc1, 0x07, 0xf2, 0x48, 0xcd, 0xc9, 0xc9, 0x07, 0x00>>
+    )
+  )
+  should.equal(messages, [TextMessage("Hello")])
+}
+
+test "the deflate offer is negotiated" {
+  let #(agreed, answer) = should.be_some(
+    websocket.negotiate_deflate(["permessage-deflate; client_max_window_bits"])
+  )
+  should.equal(agreed.server_max_window_bits, 15)
+  should.equal(answer, "permessage-deflate")
+  should.equal(websocket.negotiate_deflate(["x-webkit-deflate-frame"]), None)
+}
+
+split_at(bytes: BitArray, size: Int) -> #(BitArray, BitArray) {
+  let assert <<first:size(size)-bytes, rest:bytes>> = bytes
+  #(first, rest)
+}
+
+test "every two-part boundary preserves masked and unmasked messages" {
+  loop mask in [None, Some(<<0x37, 0xfa, 0x21, 0x3d>>)] {
+    let role = match mask {
+      None -> websocket.Role.Client
+      Some(_) -> websocket.Role.Server
+    }
+    let bytes = websocket.encode_frame(
+      Frame(True, False, websocket.Opcode.Text, <<"A small ghost 👻":utf8>>),
+      mask
+    )
+    loop index in pooka_list.range(0, bit_array.byte_size(bytes) + 1) {
+      let #(first, rest) = split_at(bytes, index)
+      let #(before, reader) = should.be_ok(
+        websocket.feed(websocket.reader(role, 1024), first)
+      )
+      let #(after, _) = should.be_ok(websocket.feed(reader, rest))
+      should.equal(
+        pooka_list.concat(before, after),
+        [TextMessage("A small ghost 👻")]
+      )
+    }
+  }
+}
+
+test "word masking round trips every short length and its final partial word" {
+  loop size in pooka_list.range(0, 258) {
+    let body = <<0x55:size(size * 8)>>
+    let bytes = websocket.encode_frame(
+      Frame(True, False, websocket.Opcode.Binary, body),
+      Some(<<1, 2, 3, 4>>)
+    )
+    let #(messages, _) = should.be_ok(websocket.feed(_server(), bytes))
+    should.equal(messages, [BinaryMessage(body)])
+  }
+}
+
+test "nonminimal lengths and a set high length bit are rejected before payload" {
+  loop bytes in [
+    <<0x82, 126, 0, 125>>,
+    <<0x82, 127, 0, 0, 0, 0, 0, 0, 255, 255>>,
+    <<0x82, 127, 128, 0, 0, 0, 0, 1, 0, 0>>
+  ] {
+    should.equal(should.be_error(websocket.feed(_client(), bytes)).code, 1002)
+  }
+}
+
+test "oversized announced payloads are refused before retaining their bytes" {
+  let reader = websocket.reader(websocket.Role.Client, 10)
+  should.equal(
+    should.be_error(websocket.feed(reader, <<0x82, 126, 1, 0>>)).code,
+    1009
+  )
+  let #(_, reader) = should.be_ok(
+    websocket.feed(reader, <<0x02, 5, 1, 2, 3, 4, 5>>)
+  )
+  should.equal(should.be_error(websocket.feed(reader, <<0x80, 6>>)).code, 1009)
+}
+
+test "an orphan continuation or an interrupted message is a protocol error" {
+  should.equal(
+    should.be_error(websocket.feed(_client(), <<0x80, 0>>)).code,
+    1002
+  )
+  let #(_, reader) = should.be_ok(websocket.feed(_client(), <<0x01, 1, 65>>))
+  should.equal(should.be_error(websocket.feed(reader, <<0x81, 0>>)).code, 1002)
+}
+
+test "UTF-8 code points can cross every message fragment boundary" {
+  let bytes = <<"é € 👻":utf8>>
+  loop index in pooka_list.range(0, bit_array.byte_size(bytes) + 1) {
+    let #(first, second) = split_at(bytes, index)
+    let opening = websocket.encode_frame(
+      Frame(False, False, websocket.Opcode.Text, first),
+      None
+    )
+    let ending = websocket.encode_frame(
+      Frame(True, False, websocket.Opcode.Continuation, second),
+      None
+    )
+    let #(messages, _) = should.be_ok(
+      websocket.feed(_client(), <<opening:bits, ending:bits>>)
+    )
+    should.equal(messages, [TextMessage("é € 👻")])
+  }
+}
+
+test "overlong encodings, surrogates and out-of-range text fail before FIN" {
+  loop bytes in [
+    <<0xc0, 0xaf>>,
+    <<0xed, 0xa0, 0x80>>,
+    <<0xf4, 0x90, 0x80, 0x80>>,
+    <<0xf5>>,
+    <<0xe0, 0x80>>
+  ] {
+    let frame = websocket.encode_frame(
+      Frame(False, False, websocket.Opcode.Text, bytes),
+      None
+    )
+    should.equal(should.be_error(websocket.feed(_client(), frame)).code, 1007)
+  }
+  should.equal(
+    should.be_error(websocket.feed(_client(), <<0x81, 1, 0xc2>>)).code,
+    1007
+  )
+}
+
+test "empty continuations do not grow retained fragment metadata" {
+  let #(_, reader) = should.be_ok(websocket.feed(_client(), <<0x01, 0>>))
+  let reader = pooka_list.fold(
+    pooka_list.range(0, 10000),
+    reader,
+    fn(reader, _) {
+      let #(messages, reader) = should.be_ok(websocket.feed(reader, <<0, 0>>))
+      should.equal(messages, [])
+      reader
+    }
+  )
+  should.equal(reader.fragments, [])
+  let #(messages, _) = should.be_ok(websocket.feed(reader, <<0x80, 0>>))
+  should.equal(messages, [TextMessage("")])
+}
+
+test "after Close no following data frame is delivered" {
+  let bytes = bit_array.concat(
+    [websocket.close(1000, "bye"), websocket.text("too late")]
+  )
+  let #(messages, reader) = should.be_ok(websocket.feed(_client(), bytes))
+  should.equal(messages, [CloseMessage(Some(1000), "bye")])
+  let #(messages, _) = should.be_ok(
+    websocket.feed(reader, websocket.text("still late"))
+  )
+  should.equal(messages, [])
+}
+
+test "close reasons must be UTF-8 and wire-only status codes are rejected" {
+  should.equal(
+    should.be_error(websocket.feed(_client(), <<0x88, 3, 3, 232, 255>>)).code,
+    1007
+  )
+  loop code in [0, 999, 1004, 1005, 1006, 1015, 2999, 5000, 65535] {
+    should.equal(
+      should.be_error(websocket.feed(_client(), <<0x88, 2, code:16>>)).code,
+      1002
+    )
+  }
+}
+
+test "a zero-byte message limit still allows control frames and empty text" {
+  let reader = websocket.reader(websocket.Role.Client, 0)
+  let #(messages, _) = should.be_ok(
+    websocket.feed(reader, <<0x89, 1, 42, 0x81, 0>>)
+  )
+  should.equal(messages, [PingMessage(<<42>>), TextMessage("")])
+}
+
+test "upgrade names and tokens are case-insensitive, subprotocols are not" {
+  let upgrade = should.be_ok(websocket.check_upgrade("GET", [
+    #("Host", "example.com"),
+    #("Upgrade", "WebSocket"),
+    #("Connection", "keep-alive, UpGrAdE"),
+    #("Sec-WebSocket-Key", "dGhlIHNhbXBsZSBub25jZQ=="),
+    #("Sec-WebSocket-Version", "13"),
+    #("Sec-WebSocket-Protocol", "Chat, chat")
+  ]))
+  should.equal(upgrade.protocols, ["Chat", "chat"])
+}
+
+test "duplicate keys, invalid base64 and duplicate or invalid protocols are refused" {
+  let common = [
+    #("host", "x"),
+    #("upgrade", "websocket"),
+    #("connection", "Upgrade"),
+    #("sec-websocket-version", "13")
+  ]
+  loop extra in [
+    [
+      #("sec-websocket-key", "dGhlIHNhbXBsZSBub25jZQ=="),
+      #("Sec-WebSocket-Key", "dGhlIHNhbXBsZSBub25jZQ==")
+    ],
+    [#("sec-websocket-key", "!!!!!!!!!!!!!!!!!!!!!!!!")],
+    [
+      #("sec-websocket-key", "dGhlIHNhbXBsZSBub25jZQ=="),
+      #("sec-websocket-protocol", "chat, chat")
+    ],
+    [
+      #("sec-websocket-key", "dGhlIHNhbXBsZSBub25jZQ=="),
+      #("sec-websocket-protocol", "bad name")
+    ]
+  ] {
+    let _ = should.be_error(
+      websocket.check_upgrade("GET", pooka_list.concat(common, extra))
+    )
+  }
+}
+
+test "RFC 7692 context takeover survives intervening uncompressed messages" {
+  let reader = websocket.with_deflate(_client(), Deflate(False, False, 15, 15))
+  let first = <<0xc1, 7, 0xf2, 0x48, 0xcd, 0xc9, 0xc9, 7, 0>>
+  let second = <<0xc1, 5, 0xf2, 0, 0x11, 0, 0>>
+  let #(messages, reader) = should.be_ok(
+    websocket.feed(
+      reader,
+      <<first:bits, websocket.text("between"):bits, second:bits>>
+    )
+  )
+  should.equal(
+    messages,
+    [TextMessage("Hello"), TextMessage("between"), TextMessage("Hello")]
+  )
+  should.be_true(bit_array.byte_size(reader.dictionary) <= 32768)
+}
+
+test "RFC 7692 stored, BFINAL, multiple-block and empty messages" {
+  loop payload in [
+    <<0, 5, 0, 0xfa, 0xff, "Hello":utf8, 0>>,
+    <<0xf3, 0x48, 0xcd, 0xc9, 0xc9, 7, 0, 0>>,
+    <<0xf2, 0x48, 5, 0, 0, 0, 0xff, 0xff, 0xca, 0xc9, 0xc9, 7, 0>>
+  ] {
+    let reader = websocket.with_deflate(
+      _client(),
+      Deflate(False, False, 15, 15)
+    )
+    let frame = websocket.encode_frame(
+      Frame(True, True, websocket.Opcode.Text, payload),
+      None
+    )
+    let #(messages, _) = should.be_ok(websocket.feed(reader, frame))
+    should.equal(messages, [TextMessage("Hello")])
+  }
+  let reader = websocket.with_deflate(_client(), Deflate(False, False, 15, 15))
+  let #(messages, _) = should.be_ok(websocket.feed(reader, <<0xc1, 1, 0>>))
+  should.equal(messages, [TextMessage("")])
+}
+
+test "compressed messages can split at every frame and TCP boundary" {
+  let payload = <<0xf2, 0x48, 0xcd, 0xc9, 0xc9, 7, 0>>
+  loop index in pooka_list.range(0, 8) {
+    let #(first, rest) = split_at(payload, index)
+    let bytes = bit_array.concat([
+      websocket.encode_frame(
+        Frame(False, True, websocket.Opcode.Text, first),
+        None
+      ),
+      <<0x89, 1, 42>>,
+      websocket.encode_frame(
+        Frame(True, False, websocket.Opcode.Continuation, rest),
+        None
+      )
+    ])
+    loop boundary in pooka_list.range(0, bit_array.byte_size(bytes) + 1) {
+      let reader = websocket.with_deflate(
+        _client(),
+        Deflate(False, False, 15, 15)
+      )
+      let #(first, rest) = split_at(bytes, boundary)
+      let #(before, reader) = should.be_ok(websocket.feed(reader, first))
+      let #(after, _) = should.be_ok(websocket.feed(reader, rest))
+      should.equal(
+        pooka_list.concat(before, after),
+        [PingMessage(<<42>>), TextMessage("Hello")]
+      )
+    }
+  }
+}
+
+test "compressed expansion and uncompressed messages both obey the plain limit" {
+  let writer = websocket.writer(
+    websocket.Role.Server,
+    Some(Deflate(False, False, 15, 15))
+  )
+  let #(bomb, _) = should.be_ok(
+    websocket.write(writer, BinaryMessage(<<0:size(800000)>>), None)
+  )
+  let reader = websocket.with_deflate(
+    websocket.reader(websocket.Role.Client, 100),
+    Deflate(False, False, 15, 15)
+  )
+  should.equal(should.be_error(websocket.feed(reader, bomb)).code, 1009)
+  let uncompressed = websocket.binary(<<0:size(808)>>)
+  should.equal(should.be_error(websocket.feed(reader, uncompressed)).code, 1009)
+}
+
+test "malformed or truncated compressed payloads are refused" {
+  loop payload in [<<>>, <<0xff>>, <<0xf2, 0x48>>, <<0, 5, 0, 0xfa, 0xff, 65>>] {
+    let reader = websocket.with_deflate(
+      _client(),
+      Deflate(False, False, 15, 15)
+    )
+    let frame = websocket.encode_frame(
+      Frame(True, True, websocket.Opcode.Binary, payload),
+      None
+    )
+    should.equal(should.be_error(websocket.feed(reader, frame)).code, 1002)
+  }
+}
+
+test "reader and writer dictionaries are values, and no-context-takeover clears them" {
+  loop reset in [False, True] {
+    let config = Deflate(reset, reset, 15, 15)
+    let initial = websocket.writer(websocket.Role.Server, Some(config))
+    let #(first, writer) = should.be_ok(
+      websocket.write(initial, TextMessage("A repeated small message"), None)
+    )
+    let #(replayed, _) = should.be_ok(
+      websocket.write(initial, TextMessage("A repeated small message"), None)
+    )
+    should.equal(first, replayed)
+    let #(second, writer) = should.be_ok(
+      websocket.write(writer, TextMessage("A repeated small message"), None)
+    )
+    let initial = websocket.with_deflate(_client(), config)
+    let #(before, reader) = should.be_ok(websocket.feed(initial, first))
+    let #(again, _) = should.be_ok(websocket.feed(initial, first))
+    should.equal(before, again)
+    let #(after, reader) = should.be_ok(websocket.feed(reader, second))
+    should.equal(after, [TextMessage("A repeated small message")])
+    match reset {
+      True -> {
+        should.equal(first, second)
+        should.equal(writer.dictionary, <<>>)
+        should.equal(reader.dictionary, <<>>)
+      }
+      False -> should.be_true(
+        bit_array.byte_size(second) < bit_array.byte_size(first)
+      )
+    }
+  }
+}
+
+test "deflate negotiation validates parameters and tries later offers" {
+  loop offer in [
+    "permessage-deflate; unknown",
+    "permessage-deflate; server_max_window_bits",
+    "permessage-deflate; client_max_window_bits=7",
+    "permessage-deflate; server_max_window_bits=16",
+    "permessage-deflate; server_no_context_takeover=1",
+    "permessage-deflate; client_max_window_bits=08",
+    "permessage-deflate; client_max_window_bits; client_max_window_bits=12"
+  ] {
+    should.equal(websocket.negotiate_deflate([offer]), None)
+    let _ = should.be_some(
+      websocket.negotiate_deflate([offer, "permessage-deflate"])
+    )
+  }
+  let #(config, answer) = should.be_some(websocket.negotiate_deflate([
+    "permessage-deflate; server_no_context_takeover; client_no_context_takeover; server_max_window_bits=\"12\"; client_max_window_bits=10"
+  ]))
+  should.equal(config, Deflate(True, True, 12, 10))
+  should.equal(
+    answer,
+    "permessage-deflate; server_no_context_takeover; client_no_context_takeover; server_max_window_bits=12; client_max_window_bits=10"
+  )
+}
+
+test "outgoing messages validate masking and close payloads" {
+  let writer = websocket.writer(websocket.Role.Client, None)
+  let _ = should.be_error(websocket.write(writer, TextMessage("x"), None))
+  let _ = should.be_error(
+    websocket.write(writer, TextMessage("x"), Some(<<1>>))
+  )
+  let #(bytes, _) = should.be_ok(
+    websocket.write(writer, TextMessage("x"), Some(<<1, 2, 3, 4>>))
+  )
+  let #(messages, _) = should.be_ok(websocket.feed(_server(), bytes))
+  should.equal(messages, [TextMessage("x")])
+  let writer = websocket.writer(websocket.Role.Server, None)
+  let _ = should.be_error(
+    websocket.write(writer, CloseMessage(None, "reason"), None)
+  )
+  let _ = should.be_error(
+    websocket.write(writer, CloseMessage(Some(1005), ""), None)
+  )
+  let _ = should.be_error(
+    websocket.write(writer, PingMessage(<<0:size(1008)>>), None)
+  )
+}
+
+test "BFINAL retains takeover history across messages and concatenated streams" {
+  let first = <<0xc1, 8, 0xf3, 0x48, 0xcd, 0xc9, 0xc9, 7, 0, 0>>
+  let second = <<0xc1, 5, 0xf2, 0, 0x11, 0, 0>>
+  let reader = websocket.with_deflate(_client(), Deflate(False, False, 15, 15))
+  let #(messages, _) = should.be_ok(
+    websocket.feed(reader, <<first:bits, second:bits>>)
+  )
+  should.equal(messages, [TextMessage("Hello"), TextMessage("Hello")])
+  let payload = <<0xf3, 0x48, 0xcd, 0xc9, 0xc9, 7, 0, 0xf2, 0, 0x11, 0, 0>>
+  let bytes = websocket.encode_frame(
+    Frame(True, True, websocket.Opcode.Text, payload),
+    None
+  )
+  let #(messages, _) = should.be_ok(websocket.feed(reader, bytes))
+  should.equal(messages, [TextMessage("HelloHello")])
+}
+
+test "every truncated prefix of the RFC compressed Hello is refused" {
+  let payload = <<0xf2, 0x48, 0xcd, 0xc9, 0xc9, 7, 0>>
+  loop size in pooka_list.range(0, 7) {
+    let assert <<prefix:size(size)-bytes, _:bytes>> = payload
+    let reader = websocket.with_deflate(
+      _client(),
+      Deflate(False, False, 15, 15)
+    )
+    let bytes = websocket.encode_frame(
+      Frame(True, True, websocket.Opcode.Text, prefix),
+      None
+    )
+    let _ = should.be_error(websocket.feed(reader, bytes))
+  }
+}
