@@ -6,7 +6,7 @@ repository = { type = "github", user = "whiplash-server", repo = "whiplash" }
 links = [{ title = "Pooka", href = "https://pooka.run" }]
 
 [dependencies]
-pooka_stdlib = ">= 0.4.1 and < 0.5.0"
+pooka_stdlib = ">= 0.4.1 and < 1.0.0"
 pooka_http = ">= 1.0.0 and < 2.0.0"
 pooka_otp = ">= 1.1.0 and < 2.0.0"
 
