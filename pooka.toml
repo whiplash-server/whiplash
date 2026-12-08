@@ -1,16 +1,20 @@
 name = "whiplash"
-version = "1.0.0"
+version = "1.1.0"
 description = "HTTP/1.1, HTTP/2, HTTP/3 and WebSocket server for Pooka, on Pooka OTP"
 licences = ["Apache-2.0"]
 repository = { type = "github", user = "whiplash-server", repo = "whiplash" }
 links = [{ title = "Pooka", href = "https://pooka.run" }]
 
 [dependencies]
-pooka_stdlib = ">= 0.4.1 and < 1.0.0"
+pooka_stdlib = ">= 0.5.0 and < 1.0.0"
 pooka_http = ">= 1.0.0 and < 2.0.0"
 pooka_otp = ">= 1.1.0 and < 2.0.0"
 
 [dev-dependencies]
+hiccup = ">= 1.0.0 and < 2.0.0"
+porch = ">= 1.0.0 and < 2.0.0"
+socklet = ">= 1.0.0 and < 2.0.0"
+ushers = ">= 1.0.0 and < 2.0.0"
 poke = ">= 1.1.0 and < 2.0.0"
 pooka_json = ">= 1.0.0 and < 2.0.0"
 

@@ -66,13 +66,12 @@ tick(output: body.Output, n: Int) -> Result(Nil, String) {
 
 ## Files
 
-`body.file(path, content_type)` is a stream of a regular file. Whiplash keeps
-a VM-wide cache like nginx's `open_file_cache`: a file's size and modification
-time for one second, and the bytes of files up to 128 KiB while those are
-current (256 files at most). **A changed file is served within a second, not
-instantly.** Files up to 128 KiB leave in one write with their head; larger
-ones go through sendfile on cleartext HTTP/1 and through the producer
-elsewhere.
+`body.file(path, content_type)` is a stream of a regular file. Whiplash
+caches the file size and the bytes of files up to 128 KiB for one second.
+The cache can hold up to 256 files. Cache misses use the standard library
+to read the metadata or file bytes. Small files can leave in one write
+with their head. Larger ones can use sendfile on cleartext HTTP/1, or
+bounded chunks from the producer on other transports.
 
 ## Uploads
 

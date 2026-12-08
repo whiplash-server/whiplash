@@ -4,12 +4,9 @@
 %% layout stay in Pooka. Authentication failures are ordinary errors.
 %% https://www.erlang.org/doc/apps/crypto/crypto.html#crypto_one_time_aead/7
 -module(whiplash_quic_crypto).
--export([hmac/3, mask/3, seal/5, open/5, xor_prefix/2, sha256/1, random/1, x25519/1, x25519_shared/2,
+-export([mask/3, seal/5, open/5, xor_prefix/2, x25519/1, x25519_shared/2,
          chain/1, signing_key/1, scheme/1, sign/3, verify/4,
          tickets/0, claim/3]).
-
-hmac(256, Key, Data) -> crypto:mac(hmac, sha256, Key, Data);
-hmac(384, Key, Data) -> crypto:mac(hmac, sha384, Key, Data).
 
 mask(0, Key, Sample) -> first_five(crypto:crypto_one_time(aes_128_ecb, Key, Sample, true));
 mask(1, Key, Sample) -> first_five(crypto:crypto_one_time(aes_256_ecb, Key, Sample, true));
@@ -44,10 +41,6 @@ open(_, _, _, _, _) -> {error, nil}.
 %% --- TLS 1.3 primitives ---------------------------------------------------------
 %% Pooka owns the handshake: messages, transcript and key schedule. These are
 %% the cryptographic operations it needs from OTP.
-
-sha256(Data) -> crypto:hash(sha256, Data).
-
-random(Size) -> crypto:strong_rand_bytes(Size).
 
 %% An x25519 key pair as {Public, Private}; an empty private key draws one.
 x25519(<<>>) -> crypto:generate_key(ecdh, x25519);

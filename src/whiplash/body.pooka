@@ -18,6 +18,7 @@
 module body
 
 import pooka/bit_array
+import pooka/file as filesystem
 import pooka/int as pooka_int
 import pooka/string as pooka_string
 import pooka/list as pooka_list
@@ -115,7 +116,10 @@ _parts(bytes: BitArray, post: fn(BitArray) -> Result(Nil, String)) -> Result(
 class File {}
 
 external _Files from erlang "whiplash_file" {
-  size(path: String) -> Result(Int, String)
+  size(path: String, inspect: fn(String) -> Result(Int, String)) -> Result(
+    Int,
+    String
+  )
 
   open(path: String) -> Result(File, String)
 
@@ -123,20 +127,28 @@ external _Files from erlang "whiplash_file" {
 
   close(file: File) -> Nil
 
-  read_all(path: String) -> Result(BitArray, String)
+  read_all(path: String, load: fn(String) -> Result(BitArray, String)) -> Result(
+    BitArray,
+    String
+  )
 }
 
 /// A whole small file, as one binary. The connection checks its length
 /// against the size announced when the stream was made.
 read_file(path: String) -> Result(BitArray, String) {
-  _Files.read_all(path)
+  _Files.read_all(path, fn(path) {
+    match filesystem.read_bytes(path) {
+      Ok(bytes) -> Ok(bytes)
+      Error(error) -> Error(error.message)
+    }
+  })
 }
 
 /// A regular file, read in bounded chunks by the supervised producer. A file
 /// changed after inspection must still satisfy the declared response length;
 /// the connection closes/resets on a mismatch rather than corrupting a pipeline.
 file(path: String, content_type: String) -> Result(Stream, String) {
-  let size = _Files.size(path)?
+  let size = _Files.size(path, _regular_file_size)?
   Ok(
     _FileStream(
       200,
@@ -154,6 +166,15 @@ file(path: String, content_type: String) -> Result(Stream, String) {
       size
     )
   )
+}
+
+// Keep the cache in Whiplash, while the standard library reads file metadata.
+_regular_file_size(path: String) -> Result(Int, String) {
+  match filesystem.info(path) {
+    Ok(info) if info.kind == filesystem.FileKind.Regular -> Ok(info.size)
+    Ok(_) -> Error("not a regular file")
+    Error(error) -> Error(error.message)
+  }
 }
 
 _file_chunks(file: File, output: Output) -> Result(Nil, String) {

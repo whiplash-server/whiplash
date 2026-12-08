@@ -1,20 +1,7 @@
 %% SPDX-License-Identifier: Apache-2.0
-%% Only OTP's cryptographic and base64 primitives live here. Handshake policy
-%% and frame parsing stay in Pooka (RFC 6455 sections 4.2.2 and 11.3.1).
+%% WebSocket per-message compression uses OTP zlib with a bounded dictionary.
 -module(whiplash_websocket_crypto).
--export([accept/1, valid_key/1, inflate/4, deflate/3]).
-
-accept(Key) ->
-    base64:encode(crypto:hash(sha,
-        <<Key/binary, "258EAFA5-E914-47DA-95CA-C5AB0DC85B11">>)).
-
-valid_key(Key) ->
-    try base64:decode(Key) of
-        Bytes when byte_size(Bytes) =:= 16 -> base64:encode(Bytes) =:= Key;
-        _ -> false
-    catch error:_ -> false
-    end.
-
+-export([inflate/4, deflate/3]).
 
 %% Each call closes its zlib handle, including errors. Carrying the bounded
 %% dictionary as bytes keeps the Pooka state independent of mutable resources.

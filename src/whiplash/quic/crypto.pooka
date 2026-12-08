@@ -11,13 +11,12 @@
 
 module crypto
 
+import pooka/crypto as primitives
 import pooka/bit
 import pooka/bit_array
 import whiplash/quic
 
 external _Otp from erlang "whiplash_quic_crypto" {
-  hmac(hash: Int, key: BitArray, bytes: BitArray) -> BitArray
-
   xor_prefix(bytes: BitArray, mask: BitArray) -> BitArray
 
   mask(cipher: Int, key: BitArray, sample: BitArray) -> BitArray
@@ -56,7 +55,7 @@ class Keys(cipher: Cipher, key: BitArray, iv: BitArray, hp: BitArray)
 
 /// HKDF-Extract with SHA-256.
 hkdf_extract(salt: BitArray, input: BitArray) -> BitArray {
-  _Otp.hmac(256, salt, input)
+  primitives.hmac(primitives.Algorithm.Sha256, salt, input)
 }
 
 /// HKDF-Expand-Label with SHA-256 (RFC 8446 section 7.1).
@@ -324,7 +323,15 @@ _expand(
       result
     }
     False -> {
-      let next = _Otp.hmac(hash, secret, <<previous:bits, info:bits, count>>)
+      let algorithm = match hash {
+        384 -> primitives.Algorithm.Sha384
+        _ -> primitives.Algorithm.Sha256
+      }
+      let next = primitives.hmac(
+        algorithm,
+        secret,
+        <<previous:bits, info:bits, count>>
+      )
       _expand(
         secret,
         info,
@@ -366,15 +373,11 @@ _xor(bytes: BitArray, mask: BitArray, _acc: BitArray) -> BitArray {
   _Otp.xor_prefix(bytes, mask)
 }
 
-external _Random from erlang "whiplash_quic_crypto" {
-  random(size: Int) -> BitArray
-}
-
 /// Seal a session ticket's contents under a server's ticket key (32 bytes,
 /// AES-256-GCM). The result starts with the twelve random bytes of its nonce,
 /// which also name the ticket.
 seal_ticket(key: BitArray, contents: BitArray) -> BitArray {
-  let nonce = _Random.random(12)
+  let nonce = primitives.random_bytes(12)
   let assert Ok(sealed) = _Otp.seal(
     1,
     key,
