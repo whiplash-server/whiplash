@@ -69,6 +69,51 @@ SETTINGS_MAX_HEADER_LIST_SIZE.
 - Field names are lowercased on HTTP/2 and HTTP/3, and connection-specific
   fields are dropped there, as those protocols require.
 
+## Compose published middleware
+
+Whiplash hands a typed `pooka/http.Request` to an application handler. Porch
+adds response headers, Ushers limits handler concurrency and time, and
+Hiccup builds problem-detail responses. Add the packages to your application.
+
+```sh
+pooka add porch
+pooka add ushers
+pooka add hiccup
+```
+
+```pooka
+module main
+
+import hiccup
+import pooka/http
+import pooka/otp
+import porch
+import ushers
+import whiplash
+
+main() {
+  let limits = ushers.with_max_requests(ushers.limits(), 32)
+  let application = ushers.guard(limits, fn(request: http.Request) {
+    match request.path {
+      "/" -> http.text(200, "Hello, Joe!")
+      _ -> hiccup.respond(404, "No bird lives here")
+    }
+  })
+  let handler = porch.guard(porch.defaults(), False, application)
+  let assert Ok(_) = whiplash.start(whiplash.options(8080), handler)
+  otp.sleep_forever()
+}
+```
+
+```sh
+curl -i http://127.0.0.1:8080/missing
+```
+
+The response includes `application/problem+json` and
+`x-content-type-options: nosniff`. Forwarded headers are ignored in this
+example. Enable trust only when requests reach Whiplash through a trusted
+proxy that controls those headers.
+
 ## When a handler fails
 
 A handler that raises ends its own HTTP/1 connection, or resets only its own

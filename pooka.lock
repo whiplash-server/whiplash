@@ -4,11 +4,29 @@ version = 1
 [requirements]
 pooka_http = ">= 1.0.0 and < 2.0.0"
 pooka_otp = ">= 1.1.0 and < 2.0.0"
-pooka_stdlib = ">= 0.4.1 and < 1.0.0"
+pooka_stdlib = ">= 0.5.0 and < 1.0.0"
 
 [dev-requirements]
+hiccup = ">= 1.0.0 and < 2.0.0"
 poke = ">= 1.1.0 and < 2.0.0"
 pooka_json = ">= 1.0.0 and < 2.0.0"
+porch = ">= 1.0.0 and < 2.0.0"
+socklet = ">= 1.0.0 and < 2.0.0"
+ushers = ">= 1.0.0 and < 2.0.0"
+
+[[packages]]
+name = "hiccup"
+version = "1.0.0"
+checksum = "d88293b4733e94c00ed090774040d0171477614fb6058087f29e6175688ab6c5"
+dependencies = ["pooka_http", "pooka_json", "pooka_stdlib"]
+requirements = { pooka_http = ">= 1.0.0 and < 2.0.0", pooka_json = ">= 1.0.0 and < 2.0.0", pooka_stdlib = ">= 0.5.0 and < 1.0.0" }
+
+[[packages]]
+name = "loggit"
+version = "1.0.0"
+checksum = "c099c58d8d9ba0f4ea84dacb9262b1551286b73a2dc64f92ab1072c15a39a080"
+dependencies = ["pooka_stdlib"]
+requirements = { pooka_stdlib = ">= 0.4.0 and < 1.0.0" }
 
 [[packages]]
 name = "poke"
@@ -44,3 +62,24 @@ version = "0.5.0"
 checksum = "2963e64de7ce6da0f353edab505e0261398005cb076186ab2a0edad7c72a5ea8"
 dependencies = []
 requirements = {  }
+
+[[packages]]
+name = "porch"
+version = "1.0.0"
+checksum = "04765d30961c7eb23e1a54789f4ac8753abb380b36a3f94f5b980d2db86edfa7"
+dependencies = ["pooka_http", "pooka_stdlib"]
+requirements = { pooka_http = ">= 1.0.0 and < 2.0.0", pooka_stdlib = ">= 0.5.0 and < 1.0.0" }
+
+[[packages]]
+name = "socklet"
+version = "1.0.0"
+checksum = "f1e93092ec67e7ead859416068a87a68b94737aae44cdbe60ccc98ef2386ed3e"
+dependencies = ["pooka_otp", "pooka_stdlib"]
+requirements = { pooka_otp = ">= 1.3.0 and < 2.0.0", pooka_stdlib = ">= 0.5.0 and < 1.0.0" }
+
+[[packages]]
+name = "ushers"
+version = "1.0.0"
+checksum = "8097fb07d676a13808c16d216cd86a7282d98569d36c4abfe9bacd01be164fd2"
+dependencies = ["loggit", "pooka_http", "pooka_otp", "pooka_stdlib"]
+requirements = { loggit = ">= 1.0.0 and < 2.0.0", pooka_http = ">= 1.0.0 and < 2.0.0", pooka_otp = ">= 1.3.0 and < 2.0.0", pooka_stdlib = ">= 0.5.0 and < 1.0.0" }

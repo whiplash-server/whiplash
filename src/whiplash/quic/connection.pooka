@@ -35,6 +35,7 @@
 
 module connection
 
+import pooka/crypto as primitives
 import pooka/bit_array
 import pooka/dict.{Dict}
 import pooka/list
@@ -46,10 +47,6 @@ import whiplash/quic.{
 }
 import whiplash/quic/crypto
 import whiplash/quic/tls
-
-external _Otp from erlang "whiplash_quic_crypto" {
-  random(size: Int) -> BitArray
-}
 
 /// What happened on a connection.
 class Event {}
@@ -359,7 +356,7 @@ _accept(
       )
       True -> {
         let #(client, server) = crypto.initial_keys(dcid)
-        let local = _Otp.random(8)
+        let local = primitives.random_bytes(8)
         let path = Path(
           retried != None || validated,
           None,
@@ -415,7 +412,7 @@ refuse(
       dl
       ), sl, scid: bytes - size(sl), _: bits>> -> {
       let #(client, server) = crypto.initial_keys(dcid)
-      let local = _Otp.random(8)
+      let local = primitives.random_bytes(8)
       let connection = Connection(
         dcid,
         local,
@@ -4001,7 +3998,7 @@ _validated(connection: Connection) -> Connection {
 // for the peer if it gave one, retiring the old (section 9.5).
 _migrate(connection: Connection, size: Int) -> Connection {
   let p = connection.path
-  let challenge = _Otp.random(8)
+  let challenge = primitives.random_bytes(8)
   let spare = list.filter(p.peer_ids.keys(), fn(sequence: Int) {
     sequence > p.peer_sequence
   })
@@ -4097,8 +4094,8 @@ _issue_ids(connection: Connection) -> Connection {
   match p.ids.size() < int.min(p.peer_limit, 4) {
     False -> connection
     True -> {
-      let id = _Otp.random(8)
-      let frame = NewConnectionId(p.issued, 0, id, _Otp.random(16))
+      let id = primitives.random_bytes(8)
+      let frame = NewConnectionId(p.issued, 0, id, primitives.random_bytes(16))
       _issue_ids(
         _with_path(
           _queue(connection, [frame]),

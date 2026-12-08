@@ -1,41 +1,27 @@
 %% SPDX-License-Identifier: Apache-2.0
-%% Bounded filesystem primitives only. Pooka owns streaming, socket writes,
-%% backpressure and response framing. These handles belong to their producer.
+%% Cache file sizes and small bodies for one second. Pooka supplies the
+%% stdlib's raw metadata and whole-file readers on misses. The streaming
+%% producer still reads through its own bounded device.
 %% https://www.erlang.org/doc/apps/kernel/file.html#read/2
 -module(whiplash_file).
--include_lib("kernel/include/file.hrl").
--export([size/1, open/1, read/1, close/1, read_all/1]).
+-export([size/2, open/1, read/1, close/1, read_all/2]).
 
-%% The server remembers what it learnt about a file for one second, like
-%% nginx's open_file_cache: its size and modification time, and the bytes of a
-%% file up to 128 KiB (so at most 32 MiB in all). Contents are only reused while the remembered size and
-%% time are current, so a changed file is seen within a second. One public ETS
-%% table serves every connection and stream worker; it holds at most 256 files
-%% and is emptied when full. Binaries over 64 bytes are shared, not copied.
 -define(VALID_MS, 1000).
 -define(SMALL, 131072).
 -define(ENTRIES, 256).
 -define(TABLE, whiplash_files).
 
-size(Path) ->
-    case info(Path) of
-        {ok, {Size, _}} -> {ok, Size};
-        {error, Reason} -> {error, Reason}
-    end.
-
-info(Path) ->
+size(Path, Inspect) ->
     Now = erlang:monotonic_time(millisecond),
     case lookup(Path) of
-        {Until, Size, Mtime, _} when Until > Now -> {ok, {Size, Mtime}};
+        {Until, Size, _} when Until > Now ->
+            {ok, Size};
         _ ->
-            %% raw: ask the operating system directly. Without it every call
-            %% queues behind OTP's single file server process.
-            case file:read_file_info(Path, [raw, {time, posix}]) of
-                {ok, #file_info{type = regular, size = Size, mtime = Mtime}} ->
-                    remember(Path, {Now + ?VALID_MS, Size, Mtime, none}),
-                    {ok, {Size, Mtime}};
-                {ok, _} -> {error, <<"not a regular file">>};
-                {error, Reason} -> {error, atom_to_binary(Reason)}
+            case Inspect(Path) of
+                {ok, Size} ->
+                    remember(Path, {Now + ?VALID_MS, Size, none}),
+                    {ok, Size};
+                Error -> Error
             end
     end.
 
@@ -86,22 +72,18 @@ read(File) ->
         {error, Reason} -> {error, atom_to_binary(Reason)}
     end.
 close(File) -> file:close(File), nil.
-read_all(Path) ->
+read_all(Path, Load) ->
     Now = erlang:monotonic_time(millisecond),
     case lookup(Path) of
-        {Until, Size, _, Bytes} when Until > Now, is_binary(Bytes), byte_size(Bytes) =:= Size ->
+        {Until, Size, Bytes} when Until > Now, is_binary(Bytes), byte_size(Bytes) =:= Size ->
             {ok, Bytes};
-        {Until, Size, Mtime, _} when Until > Now ->
-            case file:read_file(Path, [raw]) of
-                {ok, Bytes} when byte_size(Bytes) =:= Size, Size =< ?SMALL ->
-                    remember(Path, {Until, Size, Mtime, Bytes}),
+        {Until, Size, _} when Until > Now, Size =< ?SMALL ->
+            case Load(Path) of
+                {ok, Bytes} when byte_size(Bytes) =:= Size ->
+                    remember(Path, {Until, Size, Bytes}),
                     {ok, Bytes};
-                {ok, Bytes} -> {ok, Bytes};
-                {error, Reason} -> {error, atom_to_binary(Reason)}
+                Result -> Result
             end;
         _ ->
-            case file:read_file(Path, [raw]) of
-                {ok, Bytes} -> {ok, Bytes};
-                {error, Reason} -> {error, atom_to_binary(Reason)}
-            end
+            Load(Path)
     end.

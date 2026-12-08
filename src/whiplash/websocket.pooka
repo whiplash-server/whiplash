@@ -15,15 +15,13 @@ module websocket
 
 import pooka/bit
 import pooka/bit_array
+import pooka/encoding
+import pooka/hash
 import pooka/list
 import pooka/int
 import pooka/string
 
 external _Crypto from erlang "whiplash_websocket_crypto" {
-  accept(key: String) -> String
-
-  valid_key(key: String) -> Bool
-
   inflate(data: BitArray, dictionary: BitArray, window: Int, limit: Int) -> Result(
     #(BitArray, BitArray),
     Int
@@ -196,7 +194,16 @@ close(code: Int, reason: String) -> BitArray {
 /// `Sec-WebSocket-Accept` for a `Sec-WebSocket-Key`: the key and the GUID
 /// of RFC 6455, hashed with SHA-1, in base64.
 accept_key(key: String) -> String {
-  _Crypto.accept(key)
+  let bytes = <<key:utf8, "258EAFA5-E914-47DA-95CA-C5AB0DC85B11":utf8>>
+  encoding.to_base64(hash.sha1(bytes))
+}
+
+// A client nonce is exactly 16 bytes in canonical standard base64.
+_valid_key(key: String) -> Bool {
+  match encoding.from_base64(key) {
+    Ok(bytes) -> bit_array.byte_size(bytes) == 16 && encoding.to_base64(bytes) == key
+    Error(_) -> False
+  }
 }
 
 /// Check an HTTP/1.1 upgrade request's method and headers (RFC 6455
@@ -209,7 +216,7 @@ check_upgrade(method: String, headers: List(#(String, String))) -> Result(
   let key = _single(headers, "sec-websocket-key")?
   let version = _single(headers, "sec-websocket-version")?
   let _ = _require(
-    method == "GET" && host != "" && version == "13" && _Crypto.valid_key(key),
+    method == "GET" && host != "" && version == "13" && _valid_key(key),
     "invalid WebSocket method, host, version, or key"
   )?
   let _ = _require(

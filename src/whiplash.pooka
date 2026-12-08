@@ -33,6 +33,7 @@
 //// one slow stream cannot hold up its neighbours.
 module whiplash
 
+import pooka/crypto as primitives
 import pooka/dict.{Dict}
 import whiplash/hpack
 import pooka/http
@@ -3941,10 +3942,6 @@ external _Datagrams from erlang "whiplash_udp" {
   ) -> Bool
 }
 
-external _Random from erlang "whiplash_quic_crypto" {
-  random(size: Int) -> BitArray
-}
-
 // A connection tells the router which connection IDs route to it from now
 // on and which no longer do; a finished connection sends all of its IDs as
 // gone.
@@ -4061,7 +4058,7 @@ _start_h3(
             gone,
             tree,
             identity,
-            _Random.random(32),
+            primitives.random_bytes(32),
             settings,
             app
           )
@@ -4162,7 +4159,7 @@ _h3_retry(
   match #(quic.initial_token(datagram), _h3_destination(datagram)) {
     #(Ok(<<>>), Some(original)) if bit_array.byte_size(datagram) >= 1200 -> {
       let token = _Datagrams.token(secret, from, original, _now())
-      let _ = match quic.retry(datagram, _Random.random(8), token) {
+      let _ = match quic.retry(datagram, primitives.random_bytes(8), token) {
         Ok(packet) -> _Datagrams.send(udp, from, packet)
         Error(_) -> Ok(Nil)
       }

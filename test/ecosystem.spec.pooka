@@ -1,0 +1,61 @@
+// SPDX-License-Identifier: Apache-2.0
+
+module ecosystem_test
+
+import hiccup
+import pooka/bit_array
+import pooka/http
+import pooka/list
+import pooka/string
+import porch
+import socklet
+import ushers
+import whiplash
+
+test "published middleware composes with Whiplash over a Socklet connection" {
+  let handler = porch.guard(
+    porch.defaults(),
+    False,
+    ushers.guard(ushers.limits(), fn(_request: http.Request) {
+      hiccup.respond(404, "No bird lives here")
+    })
+  )
+  let assert Ok(server) = whiplash.start(whiplash.options(0), handler)
+  let result = exchange(server.port)
+  whiplash.stop(server)
+
+  let assert Ok(response) = result
+  assert string.starts_with(response, "HTTP/1.1 404")
+  assert string.contains(response, "content-type: application/problem+json")
+  assert string.contains(response, "x-content-type-options: nosniff")
+  assert string.contains(response, "No bird lives here")
+}
+
+exchange(port: Int) -> Result(String, String) {
+  let client = socklet.connect("127.0.0.1", port, 3000)?
+  let result = match socklet.send(
+    client,
+    <<"GET /missing HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n":utf8>>
+  ) {
+    Ok(Nil) -> read_response(client, [])
+    Error(reason) -> Error(reason)
+  }
+  socklet.close(client)
+  result
+}
+
+read_response(client: socklet.Socket, chunks: List(BitArray)) -> Result(
+  String,
+  String
+) {
+  match socklet.receive(client, 3000) {
+    Ok(bytes) -> read_response(client, [bytes, ..chunks])
+    Error("closed") -> match bit_array.to_string(
+      bit_array.concat(list.reverse(chunks))
+    ) {
+      Ok(response) -> Ok(response)
+      Error(_) -> Error("non-UTF-8 response")
+    }
+    Error(reason) -> Error(reason)
+  }
+}

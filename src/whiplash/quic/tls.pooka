@@ -17,15 +17,13 @@
 
 module tls
 
+import pooka/crypto as primitives
+import pooka/hash
 import pooka/bit_array
 import pooka/list
 import whiplash/quic/crypto
 
 external _Otp from erlang "whiplash_quic_crypto" {
-  sha256(data: BitArray) -> BitArray
-
-  random(size: Int) -> BitArray
-
   x25519(private: BitArray) -> #(BitArray, BitArray)
 
   x25519_shared(peer: BitArray, private: BitArray) -> Result(BitArray, Nil)
@@ -44,8 +42,6 @@ external _Otp from erlang "whiplash_quic_crypto" {
     data: BitArray,
     signature: BitArray
   ) -> Bool
-
-  hmac(hash: Int, key: BitArray, bytes: BitArray) -> BitArray
 
   tickets() -> Nil
 
@@ -134,7 +130,7 @@ load_identity(certificate: String, key: String) -> Result(Identity, String) {
   let signing = _Otp.signing_key(key)?
   match _Otp.scheme(signing) {
     0 -> Error("only RSA and P-256 ECDSA keys are supported")
-    scheme -> Ok(Identity(chain, signing, scheme, _Otp.random(32)))
+    scheme -> Ok(Identity(chain, signing, scheme, primitives.random_bytes(32)))
   }
 }
 
@@ -567,7 +563,7 @@ _spaces(count: Int, acc: BitArray) -> BitArray {
 
 /// SHA-256 of the transcript so far.
 transcript_hash(messages: BitArray) -> BitArray {
-  _Otp.sha256(messages)
+  hash.sha256(messages)
 }
 
 /// The handshake secret from the x25519 shared secret.
@@ -584,7 +580,7 @@ _handshake_secret(early: BitArray, shared: BitArray) -> BitArray {
   let derived = crypto.hkdf_expand_label(
     early,
     "derived",
-    _Otp.sha256(<<>>),
+    hash.sha256(<<>>),
     32
   )
   crypto.hkdf_extract(derived, shared)
@@ -595,7 +591,7 @@ master_secret(handshake: BitArray) -> BitArray {
   let derived = crypto.hkdf_expand_label(
     handshake,
     "derived",
-    _Otp.sha256(<<>>),
+    hash.sha256(<<>>),
     32
   )
   crypto.hkdf_extract(derived, <<0:size(256)>>)
@@ -612,7 +608,11 @@ finished_key(traffic_secret: BitArray) -> BitArray {
 
 /// A Finished message's verify_data over a transcript hash.
 verify_data(traffic_secret: BitArray, transcript_hash: BitArray) -> BitArray {
-  _Otp.hmac(256, finished_key(traffic_secret), transcript_hash)
+  primitives.hmac(
+    primitives.Algorithm.Sha256,
+    finished_key(traffic_secret),
+    transcript_hash
+  )
 }
 
 /// The x25519 shared secret with a peer, from this side's private key.
@@ -685,7 +685,7 @@ respond(
   let #(public, private) = key_pair(<<>>)
   let shared = shared_secret(peer, private)?
   let initial = _server_hello(
-    _Otp.random(32),
+    primitives.random_bytes(32),
     hello.session_id,
     public,
     resumed != None
@@ -823,7 +823,7 @@ anti_replay() -> Nil {
 new_session_ticket(flight: Flight, identity: Identity, now: Int) -> BitArray {
   let nonce = <<0>>
   let psk = crypto.hkdf_expand_label(flight.resumption, "resumption", nonce, 32)
-  let assert <<age_add:size(32)>> = _Otp.random(4)
+  let assert <<age_add:size(32)>> = primitives.random_bytes(4)
   let name = <<flight.protocol:utf8>>
   let ticket = crypto.seal_ticket(
     identity.ticket_key,
