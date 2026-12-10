@@ -2051,6 +2051,48 @@ test "a route's open function pushes uncompressed messages beside a compressed c
   whiplash.stop(running)
 }
 
+test "a closed conversation ends without killing its connection" {
+  // The conversation reports its own process, so the test can watch how
+  // it ends.
+  let conversation: otp.Subject(Pid) = otp.new_subject()
+  let route = upgrade.Route(
+    fn(message) {
+      otp.send(conversation, otp.me())
+      match message {
+        ws.TextMessage(_) -> [message]
+        _ -> []
+      }
+    },
+    None,
+    False
+  ).with_open(fn(_pusher) { otp.sleep_forever() })
+  let application = whiplash.Application(handle, fn(request) {
+    match request.path {
+      "/chat" -> Some(route)
+      _ -> None
+    }
+  })
+  let running = should.be_ok(
+    whiplash.start_application(whiplash.options(0), application)
+  )
+  let client = should.be_ok(socket.connect(running.port))
+  let _ = should.be_ok(socket.send(client, ws_headers(""), <<>>))
+  let #(_, rest) = ws_head(client, <<>>, 0)
+  let writer = ws.writer(ws.Role.Client, None)
+  let #(frame, _) = should.be_ok(
+    ws.write(writer, ws.TextMessage("hello"), Some(<<1, 2, 3, 4>>))
+  )
+  let _ = should.be_ok(socket.send(client, frame, <<>>))
+  let _ = ws_messages(client, ws.reader(ws.Role.Client, 1024), rest)
+  let assert Some(pid) = otp.receive(conversation, 2000)
+  let watch = otp.monitor(pid)
+  socket.close(client)
+  let assert Some(down) = otp.wait_down(watch, 2000)
+  // Stopping the pusher must not take the connection down with it.
+  should.be_true(down.reason != "killed")
+  whiplash.stop(running)
+}
+
 test "every response carries an RFC 9110 Date unless the handler set one" {
   with_server(whiplash.options(0), fn(running) {
     let response = request(

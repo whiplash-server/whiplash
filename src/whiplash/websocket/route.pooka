@@ -229,7 +229,13 @@ serve(
               timeout,
               fn() {
                 match pusher {
-                  Some(pid) -> otp.kill(pid)
+                  // Unlink first: a linked pusher killed outright would
+                  // take this connection down with it, and its supervisor
+                  // would report the crash.
+                  Some(pid) -> {
+                    otp.unlink(pid)
+                    otp.kill(pid)
+                  }
                   None -> Nil
                 }
                 socket.close(client)
