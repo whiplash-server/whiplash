@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- A WebSocket conversation with an open function no longer kills its own HTTP/1 connection when it ends. The pusher is unlinked before it is stopped, so no supervisor report is logged each time a client closes.
+
 ## 1.1.0 - 2026-12-08
 
 - Use the standard library for file metadata and small-file reads on cache misses.
