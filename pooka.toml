@@ -1,5 +1,5 @@
 name = "whiplash"
-version = "1.1.0"
+version = "1.2.0"
 description = "HTTP/1.1, HTTP/2, HTTP/3 and WebSocket server for Pooka, on Pooka OTP"
 licences = ["Apache-2.0"]
 repository = { type = "github", user = "whiplash-server", repo = "whiplash" }
